@@ -926,7 +926,7 @@ function InterviewFeedbackPage() {
               className="flex flex-col sm:flex-row gap-4 justify-center"
             >
               <button
-                onClick={() => navigate('/interview')}
+                onClick={() => navigate('/dashboard')}
                 className="px-6 py-3 rounded-lg font-medium transition-all duration-300 shadow-md hover:shadow-lg hover:scale-105 active:scale-95"
                 style={{ 
                   backgroundColor: 'var(--color-primary)',

@@ -389,6 +389,8 @@ export default function QuestionsPage() {
   
   // Prevent duplicate event tracking
   const hasTrackedQuestionsAccessed = useRef(false);
+  // Every question text seen for the current resume + JD + set, so regenerate can't cycle back to old ones.
+  const seenQuestionsRef = useRef({ key: '', texts: [] });
 
   useEffect(() => {
     unlockBodyScroll();
@@ -656,9 +658,17 @@ export default function QuestionsPage() {
       throw new Error('No active session');
     }
 
-    const excludeQuestionTexts = questions
+    const currentTexts = questions
       .map((item) => (item.question_text || item.question || '').trim())
       .filter(Boolean);
+    const seenKey = `${currentResumeId}|${currentJdId}|${currentQuestionSet}`;
+    if (seenQuestionsRef.current.key !== seenKey) {
+      seenQuestionsRef.current = { key: seenKey, texts: [] };
+    }
+    // Newest first; backend keeps at most the first 40.
+    const merged = [...currentTexts, ...seenQuestionsRef.current.texts];
+    const excludeQuestionTexts = merged.filter((text, i) => merged.indexOf(text) === i).slice(0, 40);
+    seenQuestionsRef.current.texts = excludeQuestionTexts;
 
     const backendOrigin = getBackendOrigin();
     const response = await fetch(`${backendOrigin}/api/generate-questions`, {

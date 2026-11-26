@@ -3449,9 +3449,18 @@ def _interview_dynamic_config(interview_row, interview_id, user_id, saved_state)
             return config
 
     questions_rows = _fetch_interview_question_rows(interview_row, interview_id, user_id)
+    # The interviewer writes live questions from the resume + JD; the saved set is only a ban list
+    # and a count/difficulty guide. Read once here: the config is cached in the saved session.
+    resume_text = ""
+    if interview_row.get('resume_id'):
+        try:
+            resume_text = (_load_stored_resume_text(interview_row['resume_id'], user_id) or "")[:12000]
+        except Exception as resume_error:
+            print(f"[WARN] Interview could not load resume text: {resume_error}")
     return {
         "job_title": interview_row.get('title') or '',
         "job_description": interview_row.get('description') or '',
+        "resume_text": resume_text,
         "core_questions": _build_core_questions_list(questions_rows),
         "coding_requirement": [],
         "time_limit_minutes": 0,

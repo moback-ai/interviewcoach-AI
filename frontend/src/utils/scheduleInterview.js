@@ -16,9 +16,10 @@ async function authHeaders() {
 export async function fetchInterviewQuota() {
   const headers = await authHeaders();
   const response = await fetch(`${getBackendOrigin()}/api/interview-quota`, { headers, credentials: 'include' });
-  const result = await response.json();
+  const result = await response.json().catch(() => ({}));
   if (!response.ok || !result.success) {
-    throw new Error(result.message || 'Failed to load interview quota');
+    const detail = result.message || result.error || 'Failed to load interview quota';
+    throw new Error(`${detail} (HTTP ${response.status})`);
   }
   return result.data;
 }

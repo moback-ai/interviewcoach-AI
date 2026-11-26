@@ -15,6 +15,7 @@ from INTERVIEW.generation_utils import (
 
 DIRECT_QUESTION_MAX_TOKENS = 4096
 DIRECT_QUESTION_TEMPERATURE = 0.4
+DIRECT_REGEN_TEMPERATURE = 0.8
 DIRECT_REVIEW_TEMPERATURE = 0.2
 DIRECT_MAX_ATTEMPTS = 3
 # Optional speed knobs (env). With nothing set, behavior is unchanged from before.
@@ -132,15 +133,46 @@ def mix_instruction(mode, total, resume_pct=50, jd_pct=50, blend_pct_resume=50, 
     return _DEFAULT_MIX
 
 
+_REGEN_ANGLES = (
+    "debugging and troubleshooting",
+    "measurement, metrics and validation",
+    "design trade-offs and alternatives",
+    "performance and scale",
+    "testing and quality",
+    "data handling and edge cases",
+    "collaboration, ownership and stakeholders",
+    "rollout, operations and maintenance",
+    "security, risk and compliance",
+    "less prominent resume projects, employers or skills",
+)
+
+
+def _regen_angles(exclude, k=3):
+    """Pick a few fresh angles; random so repeated regenerations do not converge."""
+    import random
+
+    return random.sample(_REGEN_ANGLES, k=min(k, len(_REGEN_ANGLES)))
+
+
 def _build_plan_prompt(job_title, resume_text, job_description, counts, exclude, mix=None):
     total = sum(counts.values())
     mix = mix or _DEFAULT_MIX
     exclude_block = ""
     if exclude:
         listed = "\n".join(f"- {q}" for q in exclude[:40])
+        angles = "; ".join(_regen_angles(exclude))
         exclude_block = (
-            "\nALREADY ASKED (do not repeat these questions or test the same concept):\n"
+            "\nREGENERATION: the candidate rejected the questions below and wants a clearly different set.\n"
+            "ALREADY ASKED (hard ban: no repeats, no rewording, and no question that tests the same concept,\n"
+            "feature or failure mode as any item):\n"
             f"{listed}\n"
+            "How to make the new set different:\n"
+            "- Keep the baseline skills, but ask about a DIFFERENT aspect of each than the items above did\n"
+            "  (a different feature, method, edge case or trade-off), not the same fundamentals again.\n"
+            "- Cover other projects, employers and JD requirements than the ones the items above dwell on;\n"
+            "  use at most one question on a project that already appears above, with a different probe.\n"
+            "- Do not reuse the openers or question shapes of the items above.\n"
+            f"- Lean on these fresh angles where they fit the role: {angles}.\n"
         )
     return f"""You are a senior interviewer preparing a live interview for the role: {job_title}.
 
@@ -173,8 +205,17 @@ Return ONLY JSON:
   "questions": [{{"question": "...", "difficulty": "beginner|medium|hard", "source": "work|topic|jd", "topic": "..."}}]}}"""
 
 
-def _build_review_prompt(job_title, resume_text, job_description, questions, counts, mix=None):
+def _build_review_prompt(job_title, resume_text, job_description, questions, counts, mix=None, exclude=None):
     listed = json.dumps(questions, indent=1)
+    exclude_rule = ""
+    if exclude:
+        banned = "\n".join(f"- {q}" for q in exclude[:40])
+        exclude_rule = (
+            "\nPREVIOUSLY REJECTED QUESTIONS (the new set must not repeat or reword them, or test the same\n"
+            "concept). When you rewrite a question for baseline coverage, shape or JD coverage, choose a\n"
+            "different aspect than these:\n"
+            f"{banned}\n"
+        )
     if mix:
         anchoring = f"Keep this source mix intact: {mix}"
     else:
@@ -192,7 +233,7 @@ JOB DESCRIPTION
 
 DRAFT QUESTIONS
 {listed}
-
+{exclude_rule}
 Check each question and rewrite only the ones that fail. A question fails if it:
 - is technically wrong or has a false premise,
 - invents a past incident, number or outcome in the candidate's work, or claims they used a skill their resume lacks,
@@ -363,13 +404,15 @@ def generate_direct_questions(
 
     draft = []
     last_error = None
+    # Regenerating: a little more randomness so the writer does not land on the same questions.
+    write_temp = DIRECT_REGEN_TEMPERATURE if exclude else DIRECT_QUESTION_TEMPERATURE
     plan_prompt = _build_plan_prompt(job_title, resume_text, job_description, counts, exclude, mix)
     for attempt in range(DIRECT_MAX_ATTEMPTS):
         try:
             candidate = _call(
                 plan_prompt,
                 model,
-                DIRECT_QUESTION_TEMPERATURE,
+                write_temp,
                 f"plan+write try {attempt + 1}",
                 effort=write_effort(),
             )
@@ -406,7 +449,9 @@ def generate_direct_questions(
         try:
             reviewed = _fit_to_counts(
                 _call(
-                    _build_review_prompt(job_title, resume_text, job_description, draft, counts, mix),
+                    _build_review_prompt(
+                        job_title, resume_text, job_description, draft, counts, mix, exclude
+                    ),
                     model,
                     DIRECT_REVIEW_TEMPERATURE,
                     "review",
