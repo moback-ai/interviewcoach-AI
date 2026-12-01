@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 
+from INTERVIEW import question_dedup as qd
 from INTERVIEW.generation_utils import (
     _parse_llm_json_object,
     extract_json_array,
@@ -313,12 +314,22 @@ def _counts_ok(questions, counts):
     return all(sum(1 for q in questions if q["difficulty"] == lvl) == counts[lvl] for lvl in _LEVELS)
 
 
+def _covers(questions, counts):
+    """True when every level has at least the requested number of questions."""
+    return all(sum(1 for q in questions if q["difficulty"] == lvl) >= counts[lvl] for lvl in _LEVELS)
+
+
 def _fit_to_counts(questions, counts):
     """Trim extras per level; shortfalls are returned as-is (caller decides)."""
     out = []
     for lvl in _LEVELS:
         out.extend([q for q in questions if q["difficulty"] == lvl][: counts[lvl]])
     return out
+
+
+def _overgenerate(counts):
+    """Ask the writer for ~40% extra per level so duplicates can be dropped without another LLM call."""
+    return {lvl: (n + max(1, round(n * 0.4)) if n > 0 else 0) for lvl, n in counts.items()}
 
 
 def _top_up(draft, counts, job_title, resume_text, job_description, exclude, model, mix):
@@ -330,7 +341,9 @@ def _top_up(draft, counts, job_title, resume_text, job_description, exclude, mod
     need = {lvl: max(0, counts[lvl] - have[lvl]) for lvl in _LEVELS}
     if not any(need.values()):
         return draft
-    avoid = list(exclude) + [q["question"] for q in draft]
+    # Newest first: the prompt lists only the first 40, and the questions just written (or just
+    # rejected as duplicates) matter most, so they must not be cut off behind a long exclude list.
+    avoid = [q["question"] for q in draft] + list(exclude)
     prompt = _build_plan_prompt(job_title, resume_text, job_description, need, avoid, mix)
     try:
         extra = _call(prompt, model, DIRECT_QUESTION_TEMPERATURE, "top-up", effort=write_effort())
@@ -387,10 +400,13 @@ def generate_direct_questions(
     exclude_questions=None,
     review=None,
     mix=None,
+    prior_questions=None,
 ):
     """Return {"beginner": [...], "medium": [...], "hard": [...]} in the standard question shape.
 
     `mix` is optional source-mix guidance from mix_instruction() for blend/split/hybrid.
+    `prior_questions` are earlier questions for the same resume + JD (all sets); they feed the
+    duplicate filter, and the prompt when the client sent no exclude list.
     """
     counts = {
         "beginner": max(0, int(beginner_count or 0)),
@@ -401,12 +417,23 @@ def generate_direct_questions(
     if sum(counts.values()) <= 0:
         return result
     exclude = [str(q).strip() for q in (exclude_questions or []) if str(q).strip()]
+    prior = [str(q).strip() for q in (prior_questions or []) if str(q).strip()]
+    # Everything the new set must not repeat. The prompt lists the client's exclude list, or the most
+    # recent earlier questions when the client sent none ("generate another set" does not send any).
+    all_prior = list(dict.fromkeys(exclude + prior))
+    dedup_on = bool(all_prior) and qd.dedup_enabled()
+    if not exclude and prior:
+        exclude = prior[:40]
+    # Over-generate a little when there is something to avoid, so duplicates can simply be dropped.
+    want = _overgenerate(counts) if dedup_on else counts
+    if dedup_on:
+        qd.warm_up_async()  # loads while the writer is busy
 
     draft = []
     last_error = None
     # Regenerating: a little more randomness so the writer does not land on the same questions.
     write_temp = DIRECT_REGEN_TEMPERATURE if exclude else DIRECT_QUESTION_TEMPERATURE
-    plan_prompt = _build_plan_prompt(job_title, resume_text, job_description, counts, exclude, mix)
+    plan_prompt = _build_plan_prompt(job_title, resume_text, job_description, want, exclude, mix)
     for attempt in range(DIRECT_MAX_ATTEMPTS):
         try:
             candidate = _call(
@@ -424,18 +451,54 @@ def generate_direct_questions(
             continue
         if len(candidate) > len(draft):
             draft = candidate
-        if _counts_ok(candidate, counts):
+        # With over-generation the extras are optional: a set that covers the real counts is enough,
+        # and the duplicate filter plus one short top-up handle any gap (never another full call).
+        if _covers(candidate, counts) if dedup_on else _counts_ok(candidate, counts):
             draft = candidate
             break
-        if len(candidate) >= sum(counts.values()):
+        if len(candidate) >= sum(want.values()):
             # Right number of questions but the wrong difficulty split: retrying rarely helps and
             # costs a full call, so top up the short levels below instead.
             break
+    draft = _fit_to_counts(draft, want)
+    rejected = []
+    if dedup_on and draft:
+        reject_at, borderline_at = qd.core_thresholds()
+        try:
+            draft, rejected = qd.select_non_duplicates(
+                draft, counts, all_prior, reject=reject_at, borderline=borderline_at
+            )
+        except Exception as e:
+            print(f"[WARN] Question dedup failed; keeping the draft as written: {e}")
+            draft = _fit_to_counts(draft, counts)
     draft = _fit_to_counts(draft, counts)
     if draft and not _counts_ok(draft, counts):
-        draft = _top_up(
-            draft, counts, job_title, resume_text, job_description, exclude, model, mix
+        # One short call for only the missing questions; it is told about the duplicates it must avoid.
+        avoid = list(exclude) + [r["question"] for r in rejected]
+        have = {lvl: sum(1 for q in draft if q["difficulty"] == lvl) for lvl in _LEVELS}
+        need = {lvl: max(0, counts[lvl] - have[lvl]) for lvl in _LEVELS}
+        kept = list(draft)
+        topped = _top_up(
+            draft, counts, job_title, resume_text, job_description, avoid, model, mix
         )
+        if dedup_on:
+            # The top-up is checked too; a close match is dropped rather than shown as a repeat.
+            added = topped[len(kept):]
+            if added:
+                reject_at, borderline_at = qd.core_thresholds()
+                try:
+                    added, _ = qd.select_non_duplicates(
+                        added,
+                        need,
+                        all_prior + [q["question"] for q in kept],
+                        reject=reject_at,
+                        borderline=borderline_at,
+                    )
+                except Exception as e:
+                    print(f"[WARN] Question dedup failed on the top-up; keeping it as written: {e}")
+            draft = kept + added
+        else:
+            draft = topped
     if not draft:
         if last_error is not None:
             # Surface the provider's reason (e.g. out of credits) instead of "no questions".
@@ -461,6 +524,15 @@ def generate_direct_questions(
             )
             if _counts_ok(reviewed, counts):
                 final = reviewed
+                if dedup_on:
+                    # A rewrite must not bring back a repeat; if it does, keep the checked draft.
+                    reject_at, _ = qd.core_thresholds()
+                    clean, _ = qd.select_non_duplicates(
+                        reviewed, counts, all_prior, reject=reject_at, borderline=reject_at
+                    )
+                    if len(clean) < len(reviewed):
+                        print("[WARN] Direct review reintroduced a repeated question; keeping the draft")
+                        final = draft
             else:
                 print("[WARN] Direct review returned a wrong count; keeping the draft")
         except Exception as e:

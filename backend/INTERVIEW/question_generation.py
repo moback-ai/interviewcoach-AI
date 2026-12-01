@@ -1592,6 +1592,20 @@ def filter_questions_batch(questions, job_title, dossier, level, weight, model, 
     return questions[:target_count] if target_count else questions
 
 
+def _clean_texts_for_dedup(items) -> list[str]:
+    """All non-empty question texts, uncapped (the prompt list is capped at 40; the duplicate filter is not)."""
+    out = []
+    for item in items or []:
+        text = (
+            item
+            if isinstance(item, str)
+            else (item.get("question") or item.get("question_text") or "")
+        ).strip()
+        if text:
+            out.append(text)
+    return out
+
+
 def _normalize_exclude_question_texts(exclude_questions) -> list[str]:
     if not exclude_questions:
         return []
@@ -2936,6 +2950,7 @@ def generate_coding_questions(
     dossier=None,
     exclude_questions=None,
     resume_text=None,
+    prior_questions=None,
 ):
     """
     Generate coding/programming interview questions from the raw resume text and JD
@@ -2985,6 +3000,21 @@ def generate_coding_questions(
         weights = [3, 5]
     else:
         weights = [(1, 3, 5)[i % 3] for i in range(coding_count)]
+
+    # Earlier coding tasks for this resume + JD (all sets) must not come back. Ask for one extra task so
+    # a duplicate can be dropped without another call; the extra copies the last weight.
+    from INTERVIEW import question_dedup as qd
+
+    prior_coding = [str(q).strip() for q in (prior_questions or []) if str(q).strip()]
+    all_prior_coding = list(dict.fromkeys(_clean_texts_for_dedup(exclude_questions) + prior_coding))
+    dedup_on = bool(all_prior_coding) and qd.dedup_enabled()
+    ask_count = coding_count
+    if dedup_on:
+        qd.warm_up_async()
+        ask_count = coding_count + 1
+        weights = weights + [weights[-1]]
+        if not _normalize_exclude_question_texts(exclude_questions):
+            exclude_questions = prior_coding[:40]
 
     exclude_block = _exclude_questions_block(exclude_questions)
     regeneration_block = _regeneration_mode_block(exclude_questions)
@@ -3082,7 +3112,7 @@ RULES:
    or memory bound only when it is the point of the question. Each task must be solvable in 10-20
    minutes; hard tasks are hard because of the concept, not the amount of code.
 {exclude_block}{regeneration_block}
-Return ONLY a JSON array with EXACTLY {coding_count} items. Use these weights in order: {weights}
+Return ONLY a JSON array with EXACTLY {ask_count} items. Use these weights in order: {weights}
 [
   {{"question":"Write a ...","difficulty":"coding","weight":1}}
 ]
@@ -3123,6 +3153,20 @@ No markdown. JSON ONLY."""
                     "weight": w,
                 })
             if len(normalized) >= coding_count:
+                if dedup_on:
+                    reject_at, borderline_at = qd.coding_thresholds()
+                    try:
+                        kept, rejected = qd.select_non_duplicates(
+                            normalized,
+                            {"coding": coding_count},
+                            all_prior_coding,
+                            reject=reject_at,
+                            borderline=borderline_at,
+                            levels=("coding",),
+                        )
+                        normalized = qd.fill_from_rejected(kept, rejected, coding_count - len(kept))
+                    except Exception as dedup_error:
+                        print(f"[WARN] Coding dedup failed; keeping the tasks as written: {dedup_error}")
                 best = normalized[:coding_count]
                 break
             if len(normalized) > len(best):
@@ -3422,6 +3466,19 @@ def run_pipeline_from_api(
     resolved_model = resolve_ollama_model_name()
     import shutil
 
+    # Earlier questions for this resume + JD from every set, so a new set cannot repeat any of them
+    # even when the client sends no exclude list (the dashboard's "generate another set" does not).
+    from INTERVIEW import question_dedup as qd
+
+    prior_by_kind = {"core": [], "coding": []}
+    if qd.dedup_enabled():
+        prior_by_kind = qd.load_prior_question_texts(resume_id, jd_id, user_id)
+        if prior_by_kind["core"] or prior_by_kind["coding"]:
+            print(
+                f"[INFO] Question dedup: {len(prior_by_kind['core'])} earlier core and "
+                f"{len(prior_by_kind['coding'])} earlier coding question(s) for this resume + JD"
+            )
+
     for attempt in range(max_retries):
         temp_dir = None
         try:
@@ -3530,6 +3587,7 @@ def run_pipeline_from_api(
                             dossier=dossier,
                             exclude_questions=exclude_questions,
                             resume_text=direct_text,
+                            prior_questions=prior_by_kind["coding"],
                         )
                     finally:
                         print(f"[TIMING] coding questions {time.time() - started:.1f}s")
@@ -3549,6 +3607,7 @@ def run_pipeline_from_api(
                         n_hard,
                         model=resolved_model,
                         exclude_questions=exclude_questions,
+                        prior_questions=prior_by_kind["core"],
                         mix=mix_instruction(
                             mode_label,
                             (n_beginner or 0) + (n_medium or 0) + (n_hard or 0),
