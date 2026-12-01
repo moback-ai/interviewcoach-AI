@@ -56,14 +56,21 @@ class FakeInterviewCursor:
 
 class TestInterviewQuotaHelpers(unittest.TestCase):
   @patch("common.interview_start.query_one")
-  def test_count_started_interviews_uses_started_statuses(self, mock_query_one):
+  def test_count_includes_finished_interviews(self, mock_query_one):
     mock_query_one.return_value = {"cnt": 2}
     count = count_started_interviews(USER_A)
     self.assertEqual(count, 2)
     mock_query_one.assert_called_once()
-    _sql, params = mock_query_one.call_args[0]
-    self.assertEqual(params[0], USER_A)
-    self.assertEqual(set(params[1]), set(STARTED_INTERVIEW_STATUSES))
+    sql, params = mock_query_one.call_args[0]
+    self.assertEqual(params, (USER_A,))
+    # No status filter: an ENDED interview must still use up a free slot.
+    self.assertNotIn("status", sql.lower())
+
+  @patch("common.interview_start.query_one", return_value={"cnt": 2})
+  def test_two_finished_interviews_require_payment(self, _mock_query_one):
+    quota = interview_quota(USER_A)
+    self.assertTrue(quota["payment_required"])
+    self.assertEqual(quota["free_remaining"], 0)
 
   @patch("common.interview_start.count_started_interviews", return_value=2)
   def test_payment_required_at_limit(self, _mock_count):
@@ -217,6 +224,36 @@ class TestCheckoutGuard(unittest.TestCase):
       payload = json.loads(response.get_data(as_text=True))
     self.assertEqual(status, 400)
     self.assertIn("/api/interviews/start", payload["message"])
+
+
+class QuotaCursor(FakeInterviewCursor):
+    def __init__(self, count):
+        super().__init__()
+        self.count = count
+
+    def execute(self, sql, params=None):
+        super().execute(sql, params)
+        if "count(*)" in " ".join(sql.split()).lower():
+            self._fetchone = {"cnt": self.count}
+
+
+class TestAtomicQuotaOnStart(unittest.TestCase):
+  @patch("common.interview_start.run_transaction", side_effect=lambda fn: fn(QuotaCursor(2)))
+  def test_start_blocked_inside_transaction_at_limit(self, _mock_tx):
+    from common.interview_start import PaymentRequiredError, create_started_interview
+
+    with self.assertRaises(PaymentRequiredError):
+      create_started_interview(USER_A, RESUME_ID, JD_ID, 1)
+
+  @patch("common.interview_start.create_started_interview_cur", return_value=INTERVIEW_ID)
+  @patch("common.interview_start.run_transaction")
+  def test_start_locks_user_row_and_allows_under_limit(self, mock_tx, _mock_cur):
+    from common.interview_start import create_started_interview
+
+    cur = QuotaCursor(1)
+    mock_tx.side_effect = lambda fn: fn(cur)
+    self.assertEqual(create_started_interview(USER_A, RESUME_ID, JD_ID, 1), INTERVIEW_ID)
+    self.assertTrue(any("for update" in sql.lower() for sql, _ in cur.executed))
 
 
 class TestCreateStartedInterview(unittest.TestCase):

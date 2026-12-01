@@ -2099,8 +2099,12 @@ def update_interview(interview_id):
     if request.method == 'OPTIONS':
         return jsonify({"message": "OK"}), 200
     data = request.get_json() or {}
-    execute("UPDATE interviews SET status=%s WHERE id=%s AND user_id=%s",
-            (data.get('status', 'ACTIVE'), interview_id, request.user['id']))
+    new_status = data.get('status', 'ACTIVE')
+    # Clients may only move an interview between these; ENDED is set by the server on completion.
+    if new_status not in ('STARTED', 'ACTIVE'):
+        return jsonify({"success": False, "message": "Invalid status"}), 400
+    execute("UPDATE interviews SET status=%s WHERE id=%s AND user_id=%s AND status IN ('STARTED', 'ACTIVE')",
+            (new_status, interview_id, request.user['id']))
     return jsonify({"success": True})
 
 
