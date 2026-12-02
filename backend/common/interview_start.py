@@ -36,16 +36,16 @@ def free_interview_limit() -> int:
         return 2
 
 
+_COUNT_INTERVIEWS_SQL = "SELECT COUNT(*) AS cnt FROM interviews WHERE user_id = %s"
+
+
 def count_started_interviews(user_id: str) -> int:
-    row = query_one(
-        """
-        SELECT COUNT(*) AS cnt
-        FROM interviews
-        WHERE user_id = %s
-          AND status = ANY(%s)
-        """,
-        (user_id, list(STARTED_INTERVIEW_STATUSES)),
-    )
+    """Every interview the user has begun counts toward the free quota, whatever its status now.
+
+    Counting only STARTED/ACTIVE let a finished interview (status ENDED) fall out of the count,
+    so completing an interview handed the free slot back.
+    """
+    row = query_one(_COUNT_INTERVIEWS_SQL, (user_id,))
     return int((row or {}).get("cnt") or 0)
 
 
@@ -125,8 +125,16 @@ def create_started_interview(
     *,
     retake_from: str | None = None,
     question_ids: list[str] | None = None,
+    enforce_quota: bool = True,
 ) -> str:
     def _work(cur):
+        if enforce_quota:
+            # Serialise concurrent starts for this user so two requests cannot both pass the check.
+            cur.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
+            cur.execute(_COUNT_INTERVIEWS_SQL, (user_id,))
+            row = cur.fetchone() or {}
+            if int(row.get("cnt") or 0) >= free_interview_limit():
+                raise PaymentRequiredError("Payment is required to start another interview.")
         return create_started_interview_cur(
             cur,
             user_id,

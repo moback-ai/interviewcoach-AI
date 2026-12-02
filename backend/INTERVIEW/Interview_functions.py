@@ -34,12 +34,18 @@ def _ollama_chat_options():
     return {"num_predict": num_predict, "temperature": 0.6}
 
 
+def _interview_reasoning_effort():
+    """Reasoning effort for interview calls (OpenRouter only). Low effort keeps each turn fast."""
+    return (runtime_optional_env("INTERVIEW_REASONING_EFFORT", "minimal") or "").strip().lower() or None
+
+
 def ollama_chat(*, model, messages, temperature=None, max_tokens=None):
     return llm_chat(
         model=model,
         messages=messages,
         temperature=temperature,
         max_tokens=max_tokens,
+        reasoning_effort=_interview_reasoning_effort(),
     )
 
 
@@ -315,12 +321,15 @@ def _looks_like_self_intro(text: str) -> bool:
     ) or normalized.startswith("i am") or normalized.startswith("im ")
 
     education_cues = (
-        "btech", "b tech", "be ", "b e ", "bs ", "ms ", "mtech", "bachelor", "masters",
+        "btech", "b tech", "b e", "bs", "ms", "mtech", "bachelor", "masters",
         "degree", "graduated", "graduate", "college", "university", "school",
-        "major", "minor", "student", "studying", "studied", "ece", "cse", "cs ",
+        "major", "minor", "student", "studying", "studied", "ece", "cse", "cs",
         "computer science", "engineering", "mit", "iit", "nit", "batch", "class of",
     )
-    has_education = any(cue.strip() in normalized for cue in education_cues)
+    # Whole words only: a plain substring test matched "be" inside "before" and "nit" inside "units".
+    has_education = any(
+        re.search(r"(?<![a-z0-9])" + re.escape(cue) + r"(?![a-z0-9])", normalized) for cue in education_cues
+    )
 
     background_cues = (
         "experience", "worked", "working", "internship", "intern", "years",
@@ -823,15 +832,431 @@ Your one-word label:
         print(f"[ERROR] evaluate_resume_response failed: {e}")
         return "weak" if not _is_substantive_response(response) else "strong"
 
-def generate_followup_question(original_question, weak_response, on_token=None):
+def _recent_turns_block(conversation_history, limit=8):
+    """Last few turns as plain text so follow-ups can refer to what was actually said."""
+    lines = []
+    for item in (conversation_history or [])[-limit:]:
+        role = "Interviewer" if (item or {}).get("role") == "assistant" else "Candidate"
+        content = " ".join(str((item or {}).get("content") or "").split())
+        if content:
+            lines.append(f"{role}: {content[:600]}")
+    return "\n".join(lines)
+
+
+def generate_interview_turn(
+    job_title,
+    job_description,
+    resume_text,
+    difficulty="",
+    conversation_history=None,
+    asked_texts=None,
+    banned_samples=None,
+    last_answer="",
+    strict=False,
+    target_area=None,
+    build_on_answer=False,
+):
+    """Write the interviewer's next turn: (reaction, question).
+
+    The question comes from the resume + JD + conversation; banned_samples are practice questions the
+    candidate may have seen (ban list only). The reaction is one short remark about something specific the
+    candidate just said ('' when there is no last_answer). Returns ('', '') on failure.
+    """
+    log("generate_interview_turn")
+    asked = "\n".join(f"- {t}" for t in (asked_texts or [])[-15:])
+    banned = "\n".join(f"- {t}" for t in (banned_samples or [])[:30])
+    recent = _recent_turns_block(conversation_history)
+    level_guide = {
+        "easy": "a DIRECT fundamentals question on a skill, tool or method named in the resume or JD "
+                "(how it works, the difference, when to use which), 15-40 words, no invented scenario",
+        "beginner": "a DIRECT fundamentals question on a skill, tool or method named in the resume or JD "
+                    "(how it works, the difference, when to use which), 15-40 words, no invented scenario",
+        "medium": "a how-it-works or short walkthrough question, 30-60 words, at most one follow-up part",
+        "hard": "a concrete situation with real constraints (scale, failure, deadline, trade-off) asking for a "
+                "design, diagnosis or plan, at most 60 words and 2-3 linked parts",
+    }.get(str(difficulty or "").strip().lower(), "a clear, specific question at medium difficulty")
+
+    want_reaction = bool((last_answer or "").strip())
+    if want_reaction:
+        reaction_rule = (
+            f'The candidate just answered: "{(last_answer or "").strip()[:700]}"\n'
+            "First write REACTION: ONE short natural sentence (at most 18 words) that refers to a specific thing "
+            "they actually said, the way a real interviewer reacts before moving on. Do not praise (no great, "
+            "excellent, perfect, awesome), do not ask anything in it, do not claim facts they did not say, and do "
+            "not reuse the opening words of earlier interviewer remarks.\n"
+        )
+        fmt = "REACTION: <one sentence>\nQUESTION: <the question>"
+    else:
+        reaction_rule = ""
+        fmt = "QUESTION: <the question>"
+
+    area_name = str((target_area or {}).get("area") or "").strip()
+    area_skills = ", ".join((target_area or {}).get("skills") or [])
+    if build_on_answer and want_reaction:
+        topic_rule = (
+            "- Build this question on what the candidate JUST said: pick a specific tool, decision or claim in "
+            "their answer and go one level deeper or ask the natural next question an interviewer would. Do not "
+            "jump to an unrelated topic.\n"
+        )
+    elif area_name:
+        topic_rule = (
+            f"- This question must be about the area: {area_name}"
+            + (f" (skills named in the resume/JD for it: {area_skills})" if area_skills else "")
+            + ". Do not drift back to the skills the earlier questions already covered.\n"
+        )
+    else:
+        topic_rule = (
+            "- Choose a skill, project or requirement that the questions above have NOT covered yet. Prefer "
+            "something the resume or JD names that has not come up, or something interesting the candidate said "
+            "earlier.\n"
+        )
+
+    prompt = f"""
+You are a senior interviewer running a live interview for: {job_title}.
+Ask the way a real interviewer would: pick the next question yourself from the candidate's background and the role.
+
+CANDIDATE RESUME
+{(resume_text or "(not available; use the job description)")[:4500]}
+
+JOB DESCRIPTION
+{(job_description or "")[:2500]}
+
+CONVERSATION SO FAR
+{recent or "(none yet)"}
+
+QUESTIONS ALREADY ASKED IN THIS INTERVIEW
+{asked or "(none)"}
+
+PRACTICE QUESTIONS THE CANDIDATE MAY HAVE SEEN (never ask these, reword them, or test the same concept):
+{banned or "(none)"}
+
+TASK
+{reaction_rule}Then write QUESTION: ONE question at this level: {level_guide}.
+{topic_rule}- It must have a checkable answer (a named feature, method, trade-off or diagnostic step), not "what drove your decision".
+- Use only facts in the resume for their past work; never invent incidents or numbers about it.
+{"- Your last attempt was too close to a banned or earlier question: choose a clearly different topic." if strict else ""}
+
+Reply in exactly this format, plain spoken English, no greeting, numbering or quotes:
+{fmt}
+    """
+    try:
+        res = _run_chat(
+            model="llama3",
+            messages=[{"role": "system", "content": prompt}],
+            temperature=0.8 if strict else 0.7,
+        )
+        raw = (res["message"]["content"] or "").strip()
+    except Exception as e:
+        print(f"[WARN] generate_interview_turn failed: {e}")
+        return "", ""
+
+    reaction, question = "", raw
+    match = re.search(r"QUESTION\s*:\s*(.+)", raw, flags=re.IGNORECASE | re.DOTALL)
+    if match:
+        question = match.group(1).strip()
+        head = raw[: match.start()]
+        r_match = re.search(r"REACTION\s*:\s*(.+)", head, flags=re.IGNORECASE | re.DOTALL)
+        if r_match:
+            reaction = " ".join(r_match.group(1).split())
+    question = question.strip().strip('"').strip()
+    reaction = reaction.strip().strip('"').strip()
+    if not want_reaction or "?" in reaction or len(reaction.split()) > 30:
+        reaction = ""
+    return reaction, question
+
+
+_AREA_KEYWORDS = {
+    "Frontend": ["react", "vue", "angular", "next.js", "svelte", "javascript", "typescript", "html", "css",
+                 "tailwind", "redux"],
+    "Backend frameworks": ["django", "flask", "fastapi", "node.js", "nodejs", "express", "spring", "laravel",
+                           "rails", ".net", "nestjs"],
+    "Databases": ["sql", "postgresql", "postgres", "mysql", "mongodb", "redis", "sqlite", "dynamodb", "orm",
+                  "elasticsearch"],
+    "API design": ["rest", "graphql", "grpc", "websocket", "microservices", "openapi", "swagger"],
+    "Authentication and security": ["jwt", "oauth", "authentication", "authorization", "security", "encryption",
+                                    "cors"],
+    "DevOps and cloud": ["docker", "kubernetes", "aws", "azure", "gcp", "ci/cd", "jenkins", "terraform",
+                         "github actions", "nginx", "deployment"],
+    "Testing and quality": ["pytest", "jest", "unit test", "testing", "selenium", "cypress", "tdd"],
+    "Performance and scalability": ["caching", "celery", "kafka", "rabbitmq", "queue", "scalability",
+                                    "load balanc", "optimization", "async"],
+    "Data and ML": ["pandas", "numpy", "machine learning", "tensorflow", "pytorch", "spark", "airflow", "etl"],
+    "Mobile": ["android", "ios", "react native", "flutter", "kotlin", "swift"],
+    "Programming fundamentals": ["python", "java", "c++", "golang", "data structures", "algorithms", "oop"],
+    "Version control and teamwork": ["git", "agile", "scrum", "code review"],
+}
+
+
+def derive_topic_areas(job_title, job_description, resume_text):
+    """Skill areas this role covers, from keywords in the JD + resume: [{'area': str, 'skills': [str]}].
+
+    Used to spread live questions across areas instead of always asking about the headline skills.
+    Returns [] when fewer than 3 areas match (non-technical roles): the caller then keeps free choice.
+    """
+    text = f"{job_title or ''}\n{job_description or ''}\n{resume_text or ''}".lower()
+    areas = []
+    for area, keywords in _AREA_KEYWORDS.items():
+        found = [
+            kw for kw in keywords
+            if re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", text)
+            or (kw.endswith("balanc") and kw in text)
+        ]
+        if found:
+            areas.append({"area": area, "skills": found[:5]})
+    if len(areas) < 3:
+        return []
+    areas.append({"area": "Debugging and system design", "skills": []})
+    return areas
+
+
+def _split_reaction_question(raw, want_reaction):
+    """Parse 'REACTION: ...\nQUESTION: ...' into (reaction, question). Plain text counts as the question."""
+    raw = (raw or "").strip()
+    reaction, question = "", raw
+    match = re.search(r"QUESTION\s*:\s*(.+)", raw, flags=re.IGNORECASE | re.DOTALL)
+    if match:
+        question = match.group(1).strip()
+        r_match = re.search(r"REACTION\s*:\s*(.+)", raw[: match.start()], flags=re.IGNORECASE | re.DOTALL)
+        if r_match:
+            reaction = " ".join(r_match.group(1).split())
+    question = question.strip().strip('"').strip()
+    reaction = reaction.strip().strip('"').strip()
+    if not want_reaction or "?" in reaction or len(reaction.split()) > 30:
+        reaction = ""
+    return reaction, question
+
+
+_PROJECT_FALLBACKS = {
+    "walkthrough": (
+        "Pick one project from your resume that you are most proud of and walk me through it: what it does, "
+        "your role, and how it is put together."
+    ),
+    "followup_1": "What was the hardest technical decision in that project, and why did you choose that approach?",
+    "followup_2": "If that project had ten times the users, what would break first and what would you change?",
+}
+
+
+def generate_project_turn(
+    job_title,
+    resume_text,
+    conversation_history=None,
+    asked_texts=None,
+    mode="walkthrough",
+    last_answer="",
+):
+    """Project-discussion turn: (reaction, question). mode: walkthrough | followup_1 | followup_2.
+
+    walkthrough asks the candidate to explain one project from their resume; the follow-ups are written
+    from what they said in that explanation. Falls back to a generic question if the model fails.
+    """
+    log(f"generate_project_turn:{mode}")
+    asked = "\n".join(f"- {t}" for t in (asked_texts or [])[-12:])
+    recent = _recent_turns_block(conversation_history, limit=6)
+    want_reaction = bool((last_answer or "").strip())
+    if mode == "walkthrough":
+        task = (
+            "Ask the candidate to walk you through ONE project named in their resume (pick the most relevant to "
+            "the role): what it does, their own role, and how it is built. Name the project. One or two "
+            "sentences."
+        )
+    elif mode == "followup_1":
+        task = (
+            "Ask ONE follow-up about a specific technical detail in the candidate's project explanation above "
+            "(an architecture choice, a technology they used, how a part works, why they chose it). Refer to "
+            "what they actually said."
+        )
+    else:
+        task = (
+            "Ask ONE follow-up about a challenge, bug, trade-off or limit in the candidate's project (what "
+            "went wrong, how they debugged or tested it, how it would scale, what they would change). Refer to "
+            "what they actually said."
+        )
+    reaction_rule = (
+        "First write REACTION: ONE short natural sentence (at most 18 words) about a specific thing they just "
+        "said. No praise words, no question.\n"
+        if want_reaction and mode != "walkthrough"
+        else ""
+    )
+    if mode == "walkthrough" and want_reaction:
+        reaction_rule = (
+            "First write REACTION: ONE short natural sentence (at most 18 words) that refers to a specific thing "
+            "in their last answer, then moves toward their projects. No praise words, no question.\n"
+        )
+    fmt = "REACTION: <one sentence>\nQUESTION: <the question>" if reaction_rule else "QUESTION: <the question>"
+    prompt = f"""
+You are a senior interviewer for: {job_title}. This is a live spoken interview.
+
+CANDIDATE RESUME
+{(resume_text or "(not available)")[:4500]}
+
+CONVERSATION SO FAR
+{recent or "(none)"}
+
+QUESTIONS ALREADY ASKED
+{asked or "(none)"}
+
+TASK
+{reaction_rule}{task}
+Do not repeat an earlier question. Use only facts from the resume or the candidate's own words.
+
+Reply in exactly this format, plain spoken English, no greeting or numbering:
+{fmt}
+    """
+    try:
+        res = _run_chat(
+            model="llama3",
+            messages=[{"role": "system", "content": prompt}],
+            temperature=0.7,
+        )
+        reaction, question = _split_reaction_question(res["message"]["content"], bool(reaction_rule))
+        if question:
+            return reaction, question
+    except Exception as e:
+        print(f"[WARN] generate_project_turn failed, using fallback: {e}")
+    return "", _PROJECT_FALLBACKS.get(mode, _PROJECT_FALLBACKS["followup_1"])
+
+
+_REPEAT_RE = re.compile(
+    r"\b(repeat|say (that|it) again|come again|pardon|once more|one more time|"
+    r"(didn'?t|did not|couldn'?t|could not|can'?t|cannot) (catch|hear|get) (that|it|the question|you)|"
+    r"missed (that|the question))\b",
+    re.IGNORECASE,
+)
+_INTERJECT_START_RE = re.compile(
+    r"^\s*(sorry|pardon|what do you mean|what does that mean|do you mean|are you (asking|looking)|"
+    r"can you (explain|clarify|rephrase|elaborate|give|tell)|could you (explain|clarify|rephrase|elaborate|give|tell)|"
+    r"is it (about|okay|ok|fine)|should i|which (one|project)|"
+    r"i (don'?t|did not|didn'?t) (understand|get)|not clear|rephrase)",
+    re.IGNORECASE,
+)
+
+
+def looks_like_interjection(text):
+    """Cheap pre-check: a short message that may be a request to repeat / clarify, or a question back."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    words = len(t.split())
+    if words <= 25 and _REPEAT_RE.search(t):
+        return True
+    return words <= 30 and (t.endswith("?") or bool(_INTERJECT_START_RE.search(t)))
+
+
+def classify_interjection(question, text, job_title="", job_description=""):
+    """Decide what a short candidate message is. Returns (kind, reply).
+
+    kind: ANSWER (attempt to answer: carry on as normal) | REPEAT | CLARIFY | ASKBACK | UNRELATED.
+    reply is the interviewer's spoken response for CLARIFY / ASKBACK / UNRELATED ('' otherwise).
+    Any failure returns ('ANSWER', '') so the interview keeps flowing.
+    """
+    log("classify_interjection")
+    t = (text or "").strip()
+    if len(t.split()) <= 12 and _REPEAT_RE.search(t):
+        return "REPEAT", ""
+    prompt = f"""
+You are the interviewer for: {job_title or "this role"}. You just asked the candidate:
+"{question}"
+The candidate replied: "{t}"
+
+Decide what the reply is:
+ANSWER - any attempt to answer (even partial, unsure or wrong), or saying they do not know
+REPEAT - asks to hear the question again
+CLARIFY - asks what you mean, or for an example or more detail about your question
+ASKBACK - asks you something (about the role, team, company, process, or a related doubt)
+UNRELATED - chit-chat that has nothing to do with the interview
+
+Reply in exactly this format:
+KIND: <one word from the list>
+REPLY: <only for CLARIFY, ASKBACK, UNRELATED; otherwise leave empty>
+
+REPLY rules (spoken, 1-3 short sentences, as the interviewer):
+- CLARIFY: restate your question in simpler words or with a tiny example. Do not give away the answer.
+- ASKBACK: answer briefly and honestly using only this job description: "{(job_description or "")[:1500]}". If the
+  answer is not there, say you cannot speak to that and they can ask again at the end. Never invent facts.
+- UNRELATED: respond politely in a few words. The question will be repeated after your reply, so do not ask
+  a new one.
+    """
+    try:
+        res = _run_chat(
+            model="llama3",
+            messages=[{"role": "system", "content": prompt}],
+            temperature=0.3,
+            max_tokens=220,
+        )
+        raw = (res["message"]["content"] or "").strip()
+        kind_match = re.search(r"KIND\s*:\s*([A-Za-z]+)", raw)
+        kind = (kind_match.group(1).upper() if kind_match else "ANSWER")
+        if kind not in {"ANSWER", "REPEAT", "CLARIFY", "ASKBACK", "UNRELATED"}:
+            return "ANSWER", ""
+        reply = ""
+        reply_match = re.search(r"REPLY\s*:\s*(.*)", raw, flags=re.DOTALL)
+        if reply_match:
+            reply = " ".join(reply_match.group(1).split()).strip('"').strip()
+        if kind in {"CLARIFY", "ASKBACK", "UNRELATED"} and not reply:
+            return "ANSWER", ""
+        return kind, reply
+    except Exception as e:
+        print(f"[WARN] classify_interjection failed, treating as an answer: {e}")
+        return "ANSWER", ""
+
+
+def generate_probe_followup(question, answer, conversation_history=None, job_title=""):
+    """One follow-up on a specific detail the candidate just said. Returns '' when none is needed."""
+    log("generate_probe_followup")
+    recent = _recent_turns_block(conversation_history)
+    prompt = f"""
+You are an interviewer for: {job_title or "this role"}. The candidate answered well. Decide whether one
+short follow-up on a SPECIFIC detail of their answer (a choice they made, a trade-off, a tool, a number,
+a result) would reveal more depth.
+
+Question: "{question}"
+Candidate answer: "{answer}"
+
+RECENT CONVERSATION:
+{recent or "(none)"}
+
+Rules:
+- If the answer was already complete and nothing specific is worth probing, reply exactly: NONE
+- Otherwise return ONLY one follow-up question, one sentence, that refers to something they actually said.
+- No greeting, no praise, no preamble. Never start with Hello, Hi, Thanks or Welcome.
+    """
+    try:
+        res = _run_chat(
+            model="llama3",
+            messages=[{"role": "system", "content": prompt}],
+            temperature=TEMP_QUESTION,
+        )
+        text = (res["message"]["content"] or "").strip().strip('"').strip()
+        if not text or text.upper().rstrip(".") == "NONE":
+            return ""
+        return text
+    except Exception as e:
+        print(f"[WARN] generate_probe_followup failed, skipping probe: {e}")
+        return ""
+
+
+def generate_followup_question(
+    original_question,
+    weak_response,
+    on_token=None,
+    conversation_history=None,
+    job_title="",
+    job_description="",
+):
     log("generate_followup_question")
+    recent = _recent_turns_block(conversation_history)
+    context = ""
+    if recent:
+        context = f"\nRecent conversation (use it to target a specific gap or claim):\n{recent}\n"
+    if job_title:
+        context += f"\nRole: {job_title}\n"
     prompt = f"""
 You are an AI interviewer mid-interview. The candidate's last answer was weak or incomplete.
 Ask one short follow-up that continues the same thread — do not restart the conversation.
 
 Original question: "{original_question}"
 Candidate answer: "{weak_response}"
-
+{context}
 Rules:
 - Return ONLY the follow-up question — one sentence.
 - Do NOT greet or reopen the chat. Never start with Hello, Hi, Hey, Hi there, Thanks, or Welcome.
