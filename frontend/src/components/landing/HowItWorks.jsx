@@ -55,7 +55,7 @@ export default function HowItWorks() {
     <section className="relative py-16 sm:py-20 md:py-24 lg:py-28 px-3 sm:px-4 md:px-6 bg-[linear-gradient(135deg,var(--color-bg),rgba(0,0,0,0.015))] overflow-hidden transition-colors">
       {/* Glow Background */}
       <div className="absolute inset-0 pointer-events-none -z-10">
-        <div className="absolute w-[70vw] h-[70vw] top-[-20%] left-[-10%] bg-[radial-gradient(circle,var(--color-primary)_0%,transparent_70%)] blur-3xl opacity-10" />
+        <div className="absolute w-[70vw] h-[70vw] top-[-20%] left-[-10%] bg-[radial-gradient(circle,var(--color-primary)_0%,transparent_70%)] opacity-10" />
       </div>
 
       <div className="max-w-7xl mx-auto flex flex-col lg:flex-row gap-8 sm:gap-10 md:gap-12 items-center">

@@ -1,9 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Editor } from '@monaco-editor/react';
 import {
-  PlayIcon,
-  StopIcon,
-  BugAntIcon,
   CheckCircleIcon,
   ExclamationTriangleIcon,
   CodeBracketIcon,
@@ -11,6 +7,12 @@ import {
   CpuChipIcon,
   ArrowRightEndOnRectangleIcon
 } from '@heroicons/react/24/outline';
+
+const THEME_SURFACE_STYLES = {
+  'vs-dark': { backgroundColor: '#1e1e1e', color: '#d4d4d4' },
+  'vs-light': { backgroundColor: '#ffffff', color: '#1e293b' },
+  'hc-black': { backgroundColor: '#000000', color: '#ffffff' },
+};
 
 const CodeEditor = ({
   initialCode = '',
@@ -27,12 +29,12 @@ const CodeEditor = ({
   executionTime = 0
 }) => {
   const [code, setCode] = useState(initialCode);
-  const [canRun, setCanRun] = useState(true);
+  const [, setCanRun] = useState(true);
   const [, setCanTest] = useState(true);
   const [selectedLanguage, setSelectedLanguage] = useState(language);
   const [fontSize, setFontSize] = useState(14);
   const [theme, setTheme] = useState('vs-dark');
-  const editorRef = useRef(null);
+  const textareaRef = useRef(null);
 
   const languages = [
     { value: 'javascript', label: 'JavaScript', extension: '.js' },
@@ -63,40 +65,39 @@ const CodeEditor = ({
     setCode(initialCode);
   }, [initialCode]);
 
-  const handleEditorDidMount = (editor, monaco) => {
-    editorRef.current = editor;
+  const handleTextareaKeyDown = (event) => {
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      const el = event.currentTarget;
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      const nextValue = `${code.slice(0, start)}  ${code.slice(end)}`;
+      setCode(nextValue);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.selectionStart = start + 2;
+          textareaRef.current.selectionEnd = start + 2;
+        }
+      });
+      return;
+    }
 
-    // Configure editor options
-    editor.updateOptions({
-      minimap: { enabled: true },
-      scrollBeyondLastLine: false,
-      automaticLayout: true,
-      fontSize: fontSize,
-      wordWrap: 'on',
-      lineNumbers: 'on',
-      renderWhitespace: 'selection',
-      selectOnLineNumbers: true,
-      roundedSelection: false,
-      readOnly: false,
-      cursorStyle: 'line',
-    });
-
-    // Add custom keybindings
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
-      handleRun();
-    });
-
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.Enter, () => {
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key === 'Enter') {
+      event.preventDefault();
       handleTest();
-    });
+      return;
+    }
 
-    editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.Enter, () => {
-        handleSave();
-    });
-  };
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      handleRun();
+      return;
+    }
 
-  const handleCodeChange = (value) => {
-    setCode(value || '');
+    if (event.shiftKey && event.key === 'Enter') {
+      event.preventDefault();
+      handleSave();
+    }
   };
 
   const handleLanguageChange = (newLanguage) => {
@@ -224,41 +225,23 @@ const CodeEditor = ({
       </div>
 
       {/* Editor */}
-      <div className="flex-1 relative">
-        <Editor
-          height="100%"
-          language={selectedLanguage}
+      <div className="flex-1 relative min-h-0">
+        <textarea
+          ref={textareaRef}
           value={code}
-          theme={theme}
-          onChange={handleCodeChange}
-          onMount={handleEditorDidMount}
-          options={{
-            fontSize: fontSize,
-            minimap: { enabled: false },
-            scrollBeyondLastLine: false,
-            automaticLayout: true,
-            wordWrap: 'on',
-            lineNumbers: 'on',
-            renderWhitespace: 'selection',
-            selectOnLineNumbers: true,
-            roundedSelection: false,
-            readOnly: false,
-            cursorStyle: 'line',
+          onChange={(e) => setCode(e.target.value)}
+          onKeyDown={handleTextareaKeyDown}
+          placeholder="Paste or type your code here..."
+          aria-label={`Code input (${selectedLanguage})`}
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+          autoComplete="off"
+          className="w-full h-full resize-none border-0 p-4 font-mono leading-relaxed focus:outline-none overflow-auto"
+          style={{
+            ...(THEME_SURFACE_STYLES[theme] || THEME_SURFACE_STYLES['vs-dark']),
+            fontSize: `${fontSize}px`,
             tabSize: 2,
-            insertSpaces: true,
-            detectIndentation: true,
-            formatOnPaste: false,
-            formatOnType: false,
-            suggestOnTriggerCharacters: true,
-            acceptSuggestionOnEnter: 'on',
-            quickSuggestions: true,
-            parameterHints: { enabled: false },
-            hover: { enabled: false },
-            contextmenu: true,
-            mouseWheelZoom: false,
-            smoothScrolling: false,
-            cursorBlinking: 'blink',
-            cursorSmoothCaretAnimation: 'off',
           }}
         />
       </div>

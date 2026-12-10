@@ -40,9 +40,9 @@ export const getInterviewCameraConstraints = (headTrackingEnabled) => ({
         facingMode: 'user',
       }
     : {
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 15, max: 24 },
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 15, max: 15 },
         facingMode: 'user',
       },
   audio: false,

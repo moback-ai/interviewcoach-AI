@@ -812,7 +812,7 @@ function InterviewPage() {
       <div className="relative min-h-screen interview-page-photo-bg">
         {/* Session header — dark bar, head tracking */}
         <header
-          className="sticky top-0 z-40 border-b border-white/10 bg-[#0a0b12] px-4 py-3 sm:px-6 sm:py-3.5 text-white shadow-[0_4px_24px_rgba(0,0,0,0.35)] backdrop-blur-md"
+          className="sticky top-0 z-40 border-b border-white/10 bg-[#0a0b12] px-4 py-3 sm:px-6 sm:py-3.5 text-white shadow-[0_4px_24px_rgba(0,0,0,0.35)]"
           aria-label="Interview session controls"
         >
           <div className="mx-auto flex max-w-[1600px] flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
@@ -904,17 +904,14 @@ function InterviewPage() {
                         borderColor: isAudioPlaying ? 'var(--color-primary)' : 'white'
                       }}
                       animate={isAudioPlaying ? {
-                        borderWidth: ['2px', '3px', '2px', '4px', '2px', '3px', '2px'], // Responsive border changes
-                        scale: [1, 1.01, 1, 1.02, 1, 1.01, 1], // Very subtle breathing effect
+                        scale: [1, 1.02, 1], // Subtle compositor-only breathing effect
                       } : {
-                        borderWidth: '2px',
                         scale: 1
                       }}
                       transition={isAudioPlaying ? {
-                        duration: 2.5, // Match the first wave timing
+                        duration: 2.5,
                         repeat: Infinity,
                         ease: "easeInOut",
-                        times: [0, 0.2, 0.4, 0.6, 0.8, 0.9, 1], // Match the first wave timing
                       } : {
                         duration: 0.3
                       }}

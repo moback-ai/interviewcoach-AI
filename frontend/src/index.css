@@ -513,7 +513,6 @@ body::after {
   background:
     radial-gradient(circle at 18% 22%, rgba(56, 189, 248, 0.34), transparent 42%),
     radial-gradient(circle at 82% 72%, rgba(99, 102, 241, 0.26), transparent 46%);
-  animation: auth-aurora-shift 16s ease-in-out infinite alternate;
 }
 
 @keyframes auth-aurora-shift {
@@ -1301,9 +1300,8 @@ body::after {
   background:
     linear-gradient(135deg, color-mix(in srgb, var(--color-primary) 18%, transparent), transparent),
     linear-gradient(45deg, transparent 0 48%, color-mix(in srgb, var(--color-accent) 18%, transparent) 49% 51%, transparent 52%);
-  filter: blur(2px);
   pointer-events: none;
-  animation: ai-field-pulse 8s ease-in-out infinite;
+  opacity: 0.72;
 }
 
 .floating-card {
@@ -1332,7 +1330,6 @@ body::after {
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
-  background-attachment: fixed;
 }
 
 .ai-hero-field {
@@ -4530,7 +4527,6 @@ body::after {
   mask-image: linear-gradient(180deg, rgba(0,0,0,0.96), rgba(0,0,0,0.3));
   opacity: 0.44;
   transform: translate3d(calc(var(--auth-scene-shift-x) * 0.18), calc(var(--auth-scene-shift-y) * 0.18), 0);
-  animation: auth-scene-grid-drift 28s linear infinite;
 }
 
 .auth-scene-flare {
@@ -4541,34 +4537,29 @@ body::after {
   border-radius: 999px;
   background: radial-gradient(circle, rgba(59, 130, 246, 0.14) 0%, rgba(34, 211, 238, 0.08) 32%, transparent 70%);
   transform: translate(-50%, -50%);
-  filter: blur(8px);
-  animation: auth-scene-flare-pulse 7s ease-in-out infinite;
+  opacity: 0.85;
 }
 
 .auth-scene-orb {
   border-radius: 999px;
-  filter: blur(14px);
-  will-change: transform;
-  opacity: 0.9;
-  animation: auth-scene-orb-float 16s ease-in-out infinite;
+  opacity: 0.85;
 }
 
 .auth-scene-orb-a {
   left: -5rem;
   bottom: 2rem;
-  width: 16rem;
-  height: 16rem;
-  background: rgba(34, 211, 238, 0.16);
+  width: 18rem;
+  height: 18rem;
+  background: radial-gradient(circle, rgba(34, 211, 238, 0.18) 0%, transparent 70%);
   transform: translate3d(calc(var(--auth-scene-shift-x) * -0.25), calc(var(--auth-scene-shift-y) * -0.2), 0);
 }
 
 .auth-scene-orb-b {
   right: -3rem;
   top: 5rem;
-  width: 14rem;
-  height: 14rem;
-  background: rgba(96, 165, 250, 0.15);
-  animation-delay: -6s;
+  width: 16rem;
+  height: 16rem;
+  background: radial-gradient(circle, rgba(96, 165, 250, 0.17) 0%, transparent 70%);
   transform: translate3d(calc(var(--auth-scene-shift-x) * 0.22), calc(var(--auth-scene-shift-y) * 0.16), 0);
 }
 
@@ -4576,11 +4567,8 @@ body::after {
   top: -10%;
   bottom: -10%;
   width: 8rem;
-  background: linear-gradient(180deg, rgba(255,255,255,0.14), rgba(255,255,255,0.01));
-  mix-blend-mode: screen;
-  opacity: 0.28;
-  filter: blur(0.4px);
-  animation: auth-scene-ray-sweep 18s ease-in-out infinite;
+  background: linear-gradient(180deg, rgba(255,255,255,0.12), rgba(255,255,255,0.01));
+  opacity: 0.24;
 }
 
 .auth-scene-ray-a {
@@ -4654,12 +4642,11 @@ body::after {
   border-radius: 1.75rem;
   border: 1px solid rgba(148, 197, 255, 0.18);
   background:
-    linear-gradient(180deg, rgba(6, 18, 36, 0.86), rgba(3, 11, 24, 0.8)),
+    linear-gradient(180deg, rgba(6, 18, 36, 0.92), rgba(3, 11, 24, 0.88)),
     radial-gradient(circle at top right, rgba(103, 232, 249, 0.12), transparent 28%);
   box-shadow:
     0 26px 80px rgba(0, 0, 0, 0.35),
     inset 0 1px 0 rgba(255,255,255,0.08);
-  backdrop-filter: blur(18px);
   transform: perspective(1000px) rotateX(4deg) rotateY(calc(var(--auth-scene-tilt) * 0.12));
   transition: transform 180ms ease-out;
   animation: auth-scene-card-in 780ms cubic-bezier(0.22, 1, 0.36, 1) both;

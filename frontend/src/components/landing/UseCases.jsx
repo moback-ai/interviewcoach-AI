@@ -25,7 +25,7 @@ export default function UseCases() {
     <section className="relative overflow-hidden py-16 sm:py-20 md:py-24 px-3 sm:px-4 md:px-6 lg:px-8 bg-[linear-gradient(135deg,var(--color-bg),rgba(0,0,0,0.02))] transition-colors">
       {/* Subtle Glow Effect */}
       <div className="absolute inset-0 -z-10 pointer-events-none">
-        <div className="absolute w-[50vw] h-[50vw] bottom-[-20%] right-[-15%] bg-[radial-gradient(circle,var(--color-primary)_0%,transparent_70%)] blur-3xl opacity-10" />
+        <div className="absolute w-[50vw] h-[50vw] bottom-[-20%] right-[-15%] bg-[radial-gradient(circle,var(--color-primary)_0%,transparent_70%)] opacity-10" />
       </div>
 
       <div className="max-w-7xl mx-auto text-center">
@@ -44,7 +44,7 @@ export default function UseCases() {
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: true }}
               transition={{ duration: 0.5, delay: index * 0.1 }}
-              className="bg-[var(--color-card)] border border-[var(--color-border)] rounded-3xl p-4 sm:p-6 md:p-8 text-left shadow-xl hover:shadow-2xl hover:scale-[1.015] transition-all duration-300 backdrop-blur-md bg-opacity-80"
+              className="bg-[var(--color-card)] border border-[var(--color-border)] rounded-3xl p-4 sm:p-6 md:p-8 text-left shadow-xl hover:shadow-2xl hover:scale-[1.015] transition-all duration-300"
             >
               <div className="flex items-center gap-3 sm:gap-4 mb-3 sm:mb-4 md:mb-5">
                 <div className="p-2 sm:p-3 rounded-2xl bg-gradient-to-br from-[var(--color-primary)] to-[var(--color-accent)] shadow-md">
