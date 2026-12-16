@@ -344,9 +344,12 @@ def normalize_date_of_birth(value):
     if not normalized:
         return None
     try:
-        return datetime.strptime(normalized, "%Y-%m-%d").date()
+        parsed = datetime.strptime(normalized, "%Y-%m-%d").date()
     except ValueError as exc:
         raise ValueError("Date of birth must use the YYYY-MM-DD format.") from exc
+    if parsed > datetime.utcnow().date():
+        raise ValueError("Date of birth cannot be in the future.")
+    return parsed
 
 
 def serialize_date_value(value):
@@ -1325,6 +1328,10 @@ EMPTY_UPLOAD_READABLE_MESSAGE = (
     "The uploaded resume appears to be empty or missing enough relevant information. Please upload a valid resume."
 )
 
+CORRUPT_UPLOAD_READABLE_MESSAGE = (
+    "The uploaded file is corrupted or unreadable. Please upload a valid file."
+)
+
 
 def extract_text_from_uploaded_document(file_path, ext):
     ext = ext.lower()
@@ -1333,7 +1340,7 @@ def extract_text_from_uploaded_document(file_path, ext):
             return handle.read()
     if ext == 'pdf':
         import PyPDF2
-        from PyPDF2.errors import EmptyFileError
+        from PyPDF2.errors import EmptyFileError, PdfReadError
         text = []
         try:
             with open(file_path, 'rb') as handle:
@@ -1342,6 +1349,16 @@ def extract_text_from_uploaded_document(file_path, ext):
                     text.append(page.extract_text() or "")
         except EmptyFileError:
             raise ValueError(EMPTY_UPLOAD_READABLE_MESSAGE) from None
+        except PdfReadError:
+            raise ValueError(CORRUPT_UPLOAD_READABLE_MESSAGE) from None
+        except Exception as exc:
+            detail = str(exc).lower()
+            if any(
+                token in detail
+                for token in ("eof marker", "pdf", "stream", "xref", "corrupt", "invalid")
+            ):
+                raise ValueError(CORRUPT_UPLOAD_READABLE_MESSAGE) from None
+            raise
         return "\n".join(text)
     if ext == 'docx':
         try:
@@ -1441,6 +1458,13 @@ def classify_job_description_is_technical(job_title, job_description):
 
 def get_ollama_model_name():
     return (optional_env("OLLAMA_MODEL", "llama3") or "llama3").strip()
+
+
+def get_classifier_model_name():
+    """Small/cheap model for document-type and technical-role classification."""
+    from INTERVIEW.generation_utils import resolve_classifier_model_name
+
+    return resolve_classifier_model_name()
 
 
 def _normalize_model_aliases(name: str):
@@ -1561,7 +1585,7 @@ def _parse_job_description_with_ollama(extracted_text, temp_path):
         try:
             is_technical = _run_callable_with_timeout(
                 lambda: _classify_if_technical_role(
-                    job_title, job_description, model=get_ollama_model_name()
+                    job_title, job_description, model=get_classifier_model_name()
                 ),
                 10,
                 label="Technical role classification",
@@ -1809,30 +1833,129 @@ def get_me():
     return jsonify({"user": serialize_user(user)})
 
 
-@app.route('/api/me/avatar', methods=['GET', 'OPTIONS'])
-@app.route('/functions/v1/me/avatar', methods=['GET', 'OPTIONS'])
+_AVATAR_ALLOWED_EXT = {"jpg", "jpeg", "png", "webp", "gif"}
+_AVATAR_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _avatar_relative_from_user(user_id, avatar_url):
+    relative = resolve_relative_path(avatar_url)
+    if not relative or not user_owns_storage_path(user_id, relative):
+        return None
+    if not relative.startswith("avatars/"):
+        return None
+    return validated_protected_relative_path(relative)
+
+
+def _normalize_avatar_url_for_storage(user_id, avatar_url):
+    """Persist relative avatars/{user_id}/… paths only; empty clears the avatar."""
+    value = str(avatar_url or "").strip()
+    if not value:
+        return ""
+    relative = _avatar_relative_from_user(user_id, value)
+    if not relative:
+        raise ValueError("Invalid avatar URL.")
+    return relative
+
+
+def _delete_user_avatar_file(user_id, avatar_url):
+    relative = _avatar_relative_from_user(user_id, avatar_url)
+    if relative and storage_file_exists(relative):
+        delete_files([relative])
+
+
+@app.route('/api/me/avatar', methods=['GET', 'POST', 'DELETE', 'OPTIONS'])
+@app.route('/functions/v1/me/avatar', methods=['GET', 'POST', 'DELETE', 'OPTIONS'])
 @verify_auth_token
-def get_my_avatar():
+@user_rate_limit(max_calls=30, window_seconds=60)
+def my_avatar():
     if request.method == 'OPTIONS':
         return jsonify({'message': 'OK'}), 200
 
+    user_id = request.user['id']
     user = query_one(
-        "SELECT avatar_url FROM users WHERE id = %s",
-        (request.user['id'],),
+        f"SELECT {build_user_columns(_USER_PUBLIC_FIELDS)} FROM users WHERE id = %s",
+        (user_id,),
     )
     if not user:
         return jsonify({"error": "User not found"}), 404
 
-    avatar_url = (user.get('avatar_url') or '').strip()
-    relative = resolve_relative_path(avatar_url)
-    if not relative or not user_owns_storage_path(request.user['id'], relative):
-        abort(404)
+    if request.method == 'GET':
+        avatar_url = (user.get('avatar_url') or '').strip()
+        relative = _avatar_relative_from_user(user_id, avatar_url)
+        if not relative or not safe_storage_file_path(relative):
+            abort(404)
+        return send_storage_file(relative)
 
-    clean_path = validated_protected_relative_path(relative)
-    if not clean_path or not safe_storage_file_path(clean_path):
-        abort(404)
+    if request.method == 'DELETE':
+        previous = (user.get('avatar_url') or '').strip()
+        execute(
+            "UPDATE users SET avatar_url=%s WHERE id=%s",
+            ('', user_id),
+        )
+        _delete_user_avatar_file(user_id, previous)
+        refreshed = query_one(
+            f"SELECT {build_user_columns(_USER_PUBLIC_FIELDS)} FROM users WHERE id = %s",
+            (user_id,),
+        )
+        return jsonify({"success": True, "user": serialize_user(refreshed)})
 
-    return send_storage_file(clean_path)
+    # POST — upload / replace
+    if 'file' not in request.files:
+        return jsonify({"success": False, "error": "No file uploaded"}), 400
+    file = request.files['file']
+    if not file or not file.filename:
+        return jsonify({"success": False, "error": "Empty filename"}), 400
+
+    ext = secure_filename(file.filename).rsplit('.', 1)[-1].lower()
+    if ext not in _AVATAR_ALLOWED_EXT:
+        return jsonify({
+            "success": False,
+            "error": "Use a JPG, PNG, GIF, or WEBP image.",
+        }), 400
+
+    file_bytes = file.read()
+    if not file_bytes:
+        return jsonify({"success": False, "error": "The uploaded image is empty."}), 400
+    if len(file_bytes) > _AVATAR_MAX_BYTES:
+        return jsonify({
+            "success": False,
+            "error": "Profile pictures must be 5 MB or smaller.",
+        }), 400
+
+    import uuid as _uuid
+
+    filename = f"{_uuid.uuid4().hex}.{ext}"
+    folder = f"avatars/{user_id}"
+    if not validated_protected_relative_path(f"{folder}/{filename}"):
+        return jsonify({"success": False, "error": "Invalid avatar storage path."}), 400
+
+    try:
+        result = save_bytes(file_bytes, folder, filename)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+
+    previous = (user.get('avatar_url') or '').strip()
+    new_url = result.get("relative_path") or result.get("public_url") or ""
+    execute(
+        "UPDATE users SET avatar_url=%s WHERE id=%s",
+        (new_url, user_id),
+    )
+    # Remove the previous file only after the new one is linked.
+    if previous and resolve_relative_path(previous) != result.get("relative_path"):
+        _delete_user_avatar_file(user_id, previous)
+
+    refreshed = query_one(
+        f"SELECT {build_user_columns(_USER_PUBLIC_FIELDS)} FROM users WHERE id = %s",
+        (user_id,),
+    )
+    return jsonify({
+        "success": True,
+        "data": {
+            "public_url": result.get("public_url"),
+            "relative_path": result.get("relative_path"),
+        },
+        "user": serialize_user(refreshed),
+    })
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  RESUME UPLOAD  (replaces the legacy storage layer)
@@ -2361,12 +2484,34 @@ def parse_job_description():
         if job_title and job_description:
             is_valid_jd, jd_validation_error = validate_job_description_text(job_description)
             if not is_valid_jd:
-                return jsonify({"success": False, "message": jd_validation_error}), 400
+                return jsonify({
+                    "success": False,
+                    "code": "INVALID_JD",
+                    "message": jd_validation_error,
+                }), 400
+            from common.document_type_classification import classify_is_job_description
+            try:
+                jd_ok, jd_type_message = _run_callable_with_timeout(
+                    lambda: classify_is_job_description(
+                        job_title, job_description, model=get_classifier_model_name()
+                    ),
+                    45,
+                    label="JD type classification",
+                )
+            except Exception as classify_error:
+                print(f"[WARN] JD type classification on manual accept failed: {classify_error}")
+                jd_ok, jd_type_message = True, ""
+            if not jd_ok:
+                return jsonify({
+                    "success": False,
+                    "code": "INVALID_JD",
+                    "message": jd_type_message or "This doesn’t look like a job description. Please upload a JD or paste the posting.",
+                }), 400
             is_technical = classify_job_description_is_technical(job_title, job_description)
             try:
                 is_technical = _run_callable_with_timeout(
                     lambda: _classify_if_technical_role(
-                        job_title, job_description, model=get_ollama_model_name()
+                        job_title, job_description, model=get_classifier_model_name()
                     ),
                     30,
                     label="Technical role classification",
@@ -2399,15 +2544,59 @@ def parse_job_description():
                 return jsonify({"success": False, "message": str(ve)}), 400
             is_valid_jd, jd_validation_error = validate_job_description_text(extracted_text)
             if not is_valid_jd:
-                return jsonify({"success": False, "message": jd_validation_error}), 400
+                return jsonify({
+                    "success": False,
+                    "code": "INVALID_JD",
+                    "message": jd_validation_error,
+                }), 400
 
             # File upload: raw extract only (no LLM polish) so JD content_hash is stable.
             # Paste / URL flows keep their existing LLM paths.
             parsed = extract_job_description_from_file_text(extracted_text)
+
+            # Type-check before returning fields so a resume pasted as JD never fills the UI.
+            from common.document_type_classification import classify_is_job_description
+            try:
+                jd_ok, jd_type_message = _run_callable_with_timeout(
+                    lambda: classify_is_job_description(
+                        parsed.get("job_title") or "",
+                        parsed.get("job_description") or extracted_text,
+                        model=get_classifier_model_name(),
+                    ),
+                    45,
+                    label="JD type classification",
+                )
+            except Exception as classify_error:
+                print(f"[WARN] JD type classification on parse failed: {classify_error}")
+                jd_ok, jd_type_message = True, ""
+            if not jd_ok:
+                return jsonify({
+                    "success": False,
+                    "code": "INVALID_JD",
+                    "message": jd_type_message or "This doesn’t look like a job description. Please upload a JD or paste the posting.",
+                }), 400
+
+            job_title = parsed.get("job_title") or ""
+            job_description = parsed.get("job_description") or extracted_text
+            # File extract uses keyword-only by default; run the LLM classifier here
+            # so mechanical/CAD roles don't get the coding slider.
+            is_technical = bool(parsed.get("is_technical"))
+            try:
+                is_technical = _run_callable_with_timeout(
+                    lambda: _classify_if_technical_role(
+                        job_title, job_description, model=get_classifier_model_name()
+                    ),
+                    30,
+                    label="Technical role classification",
+                )
+            except Exception as classify_error:
+                print(f"[WARN] LLM technical classification on file parse failed: {classify_error}")
+                is_technical = classify_job_description_is_technical(job_title, job_description)
+
             return jsonify({"success": True, "data": {
-                "job_title": parsed["job_title"],
-                "job_description": parsed["job_description"],
-                "is_technical": parsed["is_technical"],
+                "job_title": job_title,
+                "job_description": job_description,
+                "is_technical": bool(is_technical),
                 "parser": parsed.get("parser", "extract"),
             }})
         finally:
@@ -2479,7 +2668,7 @@ def extract_job_from_url_api():
             try:
                 is_technical = _run_callable_with_timeout(
                     lambda: _classify_if_technical_role(
-                        job_title, combined_description, model=get_ollama_model_name()
+                        job_title, combined_description, model=get_classifier_model_name()
                     ),
                     10,
                     label="Technical role classification",
@@ -2528,7 +2717,7 @@ def classify_technical_role():
         try:
             is_technical = _run_callable_with_timeout(
                 lambda: _classify_if_technical_role(
-                    job_title, job_description, model=get_ollama_model_name()
+                    job_title, job_description, model=get_classifier_model_name()
                 ),
                 10,
                 label="Technical role classification",
@@ -2538,6 +2727,104 @@ def classify_technical_role():
         return jsonify({"success": True, "is_technical": is_technical})
     except Exception as e:
         return jsonify({"success": False, "message": str(e), "is_technical": False}), 500
+
+
+@app.route('/api/validate-resume', methods=['POST', 'OPTIONS'])
+@app.route('/functions/v1/validate-resume', methods=['POST', 'OPTIONS'])
+@verify_auth_token
+@user_rate_limit(max_calls=20, window_seconds=60)
+def validate_resume_only():
+    """Immediate resume-only type check (does not require a JD)."""
+    if request.method == 'OPTIONS':
+        return jsonify({"message": "OK"}), 200
+
+    from common.document_type_classification import classify_is_resume
+
+    if 'file' not in request.files or not request.files['file'] or not request.files['file'].filename:
+        return jsonify({
+            "success": False,
+            "code": "MISSING_RESUME",
+            "message": "Resume file is required",
+        }), 400
+
+    upload = request.files['file']
+    ext = secure_filename(upload.filename).rsplit('.', 1)[-1].lower()
+    if ext not in ['pdf', 'doc', 'docx', 'txt']:
+        return jsonify({
+            "success": False,
+            "code": "INVALID_RESUME",
+            "message": "File type not allowed for resume",
+        }), 400
+
+    user_id = request.user['id']
+    model = get_classifier_model_name()
+    temp_path = None
+    try:
+        upload_bytes = upload.read()
+        upload.stream.seek(0)
+        already_stored = bool(query_one(
+            """
+            SELECT 1 AS x FROM resumes
+            WHERE user_id=%s AND (
+                content_hash=%s
+                OR (content_hash IS NULL AND lower(file_name)=lower(%s))
+            )
+            LIMIT 1
+            """,
+            (user_id, hash_resume_bytes(upload_bytes), upload.filename or ""),
+        ))
+        if already_stored:
+            print("[INFO] Resume already stored for this user; skipping type check")
+            return jsonify({
+                "success": True,
+                "message": "Resume looks valid",
+                "data": {"resume_ok": True, "skipped": True},
+            })
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=f'.{ext}') as tf:
+            upload.save(tf.name)
+            temp_path = tf.name
+        try:
+            resume_text = extract_text_from_uploaded_document(temp_path, ext)
+        except ValueError as ve:
+            return jsonify({
+                "success": False,
+                "code": "INVALID_RESUME",
+                "message": str(ve),
+            }), 400
+
+        try:
+            resume_ok, resume_message = _run_callable_with_timeout(
+                lambda: classify_is_resume(resume_text, model=model),
+                45,
+                label="Resume type classification",
+            )
+        except Exception as classify_error:
+            print(f"[WARN] Resume-only type classification timed out/failed: {classify_error}")
+            resume_ok, resume_message = validate_resume_text(resume_text)
+
+        if not resume_ok:
+            return jsonify({
+                "success": False,
+                "code": "INVALID_RESUME",
+                "message": resume_message or "This doesn’t look like a resume. Please upload the right file.",
+                "data": {"resume_ok": False},
+            }), 400
+
+        return jsonify({
+            "success": True,
+            "message": "Resume looks valid",
+            "data": {"resume_ok": True},
+        })
+    except Exception as exc:
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(exc)}), 500
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
 
 @app.route('/api/validate-upload-documents', methods=['POST', 'OPTIONS'])
@@ -2581,7 +2868,7 @@ def validate_upload_documents():
             "message": "job_title and job_description are required",
         }), 400
 
-    model = get_ollama_model_name()
+    model = get_classifier_model_name()
     resume_ok = True
     resume_message = ""
 
@@ -2690,7 +2977,7 @@ def validate_upload_documents():
         return jsonify({
             "success": False,
             "code": "INVALID_RESUME",
-            "message": resume_message or "The uploaded file does not look like a resume.",
+            "message": resume_message or "This doesn’t look like a resume. Please upload the right file.",
             "data": {"resume_ok": False, "jd_ok": None},
         }), 400
 
@@ -2712,7 +2999,7 @@ def validate_upload_documents():
         return jsonify({
             "success": False,
             "code": "INVALID_JD",
-            "message": jd_message or "The job description does not look like a job posting.",
+            "message": jd_message or "This doesn’t look like a job description. Please upload a JD or paste the posting.",
             "data": {"resume_ok": True, "jd_ok": False},
         }), 400
 
@@ -2847,7 +3134,16 @@ def generate_questions():
 
         skills_list = None
         if skills_text:
-            skills_list = [s.strip() for s in (skills_text or "").split(",") if s and s.strip()]
+            raw_skills = [s.strip() for s in (skills_text or "").split(",") if s and s.strip()]
+            # Require at least one letter or digit so symbol-only entries (..., @@@) are rejected,
+            # while labels like C++, C#, and .NET remain valid.
+            invalid_skills = [s for s in raw_skills if not re.search(r"[A-Za-z0-9]", s)]
+            if invalid_skills:
+                return jsonify({
+                    "success": False,
+                    "message": "Please enter a valid skill. Symbol-only entries are not allowed.",
+                }), 400
+            skills_list = raw_skills
             if not skills_list:
                 return jsonify({
                     "success": False,
@@ -3453,8 +3749,8 @@ def _interview_dynamic_config(interview_row, interview_id, user_id, saved_state)
             return config
 
     questions_rows = _fetch_interview_question_rows(interview_row, interview_id, user_id)
-    # The interviewer writes live questions from the resume + JD; the saved set is only a ban list
-    # and a count/difficulty guide. Read once here: the config is cached in the saved session.
+    # Live interview asks this exact generated set (resume_id + jd_id + question_set).
+    # Read once here: the config is cached in the saved session.
     resume_text = ""
     if interview_row.get('resume_id'):
         try:
@@ -4765,6 +5061,44 @@ def _safe_int(value, default=0):
         return default
 
 
+def _as_iso_timestamp(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    text = str(value).strip()
+    return text or None
+
+
+def _parse_timestamp(value):
+    """Best-effort parse for min/max over mixed datetime / ISO strings."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _max_timestamp(*values):
+    parsed = [dt for dt in (_parse_timestamp(v) for v in values) if dt is not None]
+    if not parsed:
+        return None
+    return max(parsed)
+
+
+def _min_timestamp(*values):
+    parsed = [dt for dt in (_parse_timestamp(v) for v in values) if dt is not None]
+    if not parsed:
+        return None
+    return min(parsed)
+
+
 def _question_sort_key(row):
     difficulty_order = {"easy": 1, "medium": 2, "hard": 3}
     experience_order = {"beginner": 1, "intermediate": 2, "expert": 3}
@@ -4854,6 +5188,8 @@ def _build_dashboard_pairings(user_id):
                 'jobTitle': jd.get('title', 'Untitled role'),
                 'jobDescription': jd.get('description', ''),
                 'technical': jd.get('technical', True),
+                'resumeUploadedAt': _as_iso_timestamp(resume.get('uploaded_at')),
+                'jdCreatedAt': _as_iso_timestamp(jd.get('created_at')),
                 'questionSets': {},
             }
         return pairings[key]
@@ -4894,22 +5230,56 @@ def _build_dashboard_pairings(user_id):
     result = []
     for pairing in pairings.values():
         question_sets = []
+        pairing_created_candidates = [
+            pairing.get('resumeUploadedAt'),
+            pairing.get('jdCreatedAt'),
+        ]
+        pairing_updated_candidates = list(pairing_created_candidates)
         for set_number, set_data in sorted(pairing['questionSets'].items(), key=lambda item: item[0], reverse=True):
             interviews_for_set = sorted(
                 set_data['interviews'],
                 key=lambda row: row.get('attempt_number') or 0,
                 reverse=True,
             )
+            question_created = [
+                q.get('created_at') for q in set_data['questions'] if q.get('created_at')
+            ]
+            interview_times = [
+                inv.get('scheduled_at') or inv.get('created_at')
+                for inv in interviews_for_set
+                if inv.get('scheduled_at') or inv.get('created_at')
+            ]
+            set_created_dt = _min_timestamp(*question_created) or _min_timestamp(*interview_times)
+            set_updated_dt = _max_timestamp(*(question_created + interview_times)) or set_created_dt
+            set_created_iso = _as_iso_timestamp(set_created_dt)
+            set_updated_iso = _as_iso_timestamp(set_updated_dt)
+            last_practiced_dt = _max_timestamp(*interview_times)
             question_sets.append({
                 'questionSetNumber': set_number,
                 'questions': set_data['questions'],
                 'interviews': interviews_for_set,
                 'total_attempts': len(interviews_for_set),
+                'createdAt': set_created_iso,
+                'updatedAt': set_updated_iso,
+                'lastPracticedAt': _as_iso_timestamp(last_practiced_dt),
             })
+            pairing_created_candidates.append(set_created_iso)
+            pairing_updated_candidates.append(set_updated_iso)
         pairing['questionSets'] = question_sets
+        pairing['createdAt'] = _as_iso_timestamp(_min_timestamp(*pairing_created_candidates))
+        pairing['updatedAt'] = _as_iso_timestamp(
+            _max_timestamp(*pairing_updated_candidates)
+        ) or pairing.get('createdAt')
         result.append(pairing)
 
-    result.sort(key=lambda pairing: pairing['questionSets'][0]['questionSetNumber'] if pairing['questionSets'] else 0, reverse=True)
+    # Most recently touched pairings first; tie-break on newest set number.
+    result.sort(
+        key=lambda pairing: (
+            pairing.get('updatedAt') or '',
+            pairing['questionSets'][0]['questionSetNumber'] if pairing.get('questionSets') else 0,
+        ),
+        reverse=True,
+    )
     return result
 
 
@@ -4944,6 +5314,7 @@ def update_me():
     date_of_birth = data['date_of_birth'] if 'date_of_birth' in data else nested_data.get('date_of_birth', missing)
     gender = data['gender'] if 'gender' in data else nested_data.get('gender', missing)
     password = data.get('password')
+    previous_avatar_url = None
     try:
         if full_name is not missing:
             updates.append('full_name=%s')
@@ -4956,8 +5327,15 @@ def update_me():
             updates.append('nickname=%s')
             params.append(str(nickname).strip())
         if avatar_url is not missing:
+            current = query_one(
+                "SELECT avatar_url FROM users WHERE id=%s",
+                (request.user['id'],),
+            ) or {}
+            previous_avatar_url = (current.get('avatar_url') or '').strip()
+            # Normalize so /api/files/avatars/... and avatars/... are treated as the same file.
+            next_avatar = _normalize_avatar_url_for_storage(request.user['id'], avatar_url)
             updates.append('avatar_url=%s')
-            params.append(str(avatar_url or '').strip())
+            params.append(next_avatar)
         if date_of_birth is not missing:
             updates.append('date_of_birth=%s')
             params.append(normalize_date_of_birth(date_of_birth))
@@ -4985,6 +5363,17 @@ def update_me():
         if 'idx_users_username_unique' in str(exc).lower():
             return jsonify({'error': 'Username is already taken'}), 409
         raise
+
+    if avatar_url is not missing:
+        previous_relative = _avatar_relative_from_user(request.user['id'], previous_avatar_url)
+        new_relative = _avatar_relative_from_user(
+            request.user['id'],
+            str((user or {}).get('avatar_url') or ''),
+        )
+        # Only delete when the stored file actually changed (not relative vs serialized URL).
+        if previous_relative and previous_relative != new_relative:
+            _delete_user_avatar_file(request.user['id'], previous_avatar_url)
+
     return jsonify({'success': True, 'user': serialize_user(user)})
 
 

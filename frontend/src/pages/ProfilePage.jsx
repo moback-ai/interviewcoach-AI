@@ -95,14 +95,22 @@ const ProfileSection = ({
   formatDate,
   statusMessage,
   statusTone,
+  setProfileStatus,
   avatarPreviewTrusted,
   savedAvatarReloadKey,
   avatarFile,
   avatarError,
+  avatarRemovePending,
   handleAvatarFileChange,
+  handleAvatarRemove,
 }) => {
-  const hasStoredAvatar = Boolean(profileData.avatar_url);
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
+  const hasStoredAvatar = Boolean(profileData.avatar_url) && !avatarRemovePending;
   const displayName = profileData.full_name || profileData.nickname || profileData.email || 'InterviewCoach';
+
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [profileData.avatar_url, savedAvatarReloadKey, avatarRemovePending]);
 
   return (
     <div className="space-y-6">
@@ -112,7 +120,10 @@ const ProfileSection = ({
         </h2>
         {!isEditing ? (
           <button
-            onClick={() => setIsEditing(true)}
+            onClick={() => {
+              setProfileStatus(null);
+              setIsEditing(true);
+            }}
             className="flex items-center space-x-2 px-4 py-2 text-sm font-medium text-[var(--color-primary)] hover:bg-[var(--color-input-bg)] rounded-lg transition"
           >
             <FiEdit3 size={16} />
@@ -161,12 +172,16 @@ const ProfileSection = ({
                   <ProfileAvatarCanvas
                     previewFile={avatarFile}
                     className="h-full w-full"
+                    onError={() => setAvatarLoadFailed(true)}
+                    onLoad={() => setAvatarLoadFailed(false)}
                   />
-                ) : hasStoredAvatar ? (
+                ) : hasStoredAvatar && !avatarLoadFailed ? (
                   <ProfileAvatarCanvas
                     loadSavedAvatar
                     reloadKey={savedAvatarReloadKey}
                     className="h-full w-full"
+                    onError={() => setAvatarLoadFailed(true)}
+                    onLoad={() => setAvatarLoadFailed(false)}
                   />
                 ) : (
                   <span>{getProfileInitials(displayName)}</span>
@@ -180,22 +195,40 @@ const ProfileSection = ({
                   Upload a JPG, PNG, GIF, or WEBP image up to 5 MB.
                 </p>
                 <p className="text-xs text-[var(--color-text-secondary)]">
-                  {avatarFile ? `Selected: ${avatarFile.name}` : hasStoredAvatar ? 'Current photo ready to update.' : 'Using initials until you upload a photo.'}
+                  {avatarFile
+                    ? `Selected: ${avatarFile.name}`
+                    : avatarRemovePending
+                      ? 'Photo will be removed when you save.'
+                      : hasStoredAvatar
+                        ? 'Current photo ready to update.'
+                        : 'Using initials until you upload a photo.'}
                 </p>
               </div>
             </div>
 
             {isEditing ? (
-              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-input-bg)] px-4 py-2 text-sm font-medium text-[var(--color-text-primary)] transition hover:border-[var(--color-primary)] hover:text-[var(--color-primary)]">
-                <FiCamera size={16} />
-                <span>{hasStoredAvatar || avatarPreviewTrusted ? 'Change photo' : 'Upload photo'}</span>
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp,image/gif"
-                  className="hidden"
-                  onChange={handleAvatarFileChange}
-                />
-              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-input-bg)] px-4 py-2 text-sm font-medium text-[var(--color-text-primary)] transition hover:border-[var(--color-primary)] hover:text-[var(--color-primary)]">
+                  <FiCamera size={16} />
+                  <span>{hasStoredAvatar || avatarPreviewTrusted ? 'Change photo' : 'Upload photo'}</span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    className="hidden"
+                    onChange={handleAvatarFileChange}
+                  />
+                </label>
+                {(hasStoredAvatar || avatarPreviewTrusted || avatarRemovePending) ? (
+                  <button
+                    type="button"
+                    onClick={handleAvatarRemove}
+                    className="inline-flex items-center gap-2 rounded-lg border border-[var(--color-border)] px-4 py-2 text-sm font-medium text-[var(--color-text-secondary)] transition hover:border-[var(--color-error)] hover:text-[var(--color-error)]"
+                  >
+                    <FiX size={16} />
+                    <span>Remove photo</span>
+                  </button>
+                ) : null}
+              </div>
             ) : null}
           </div>
 
@@ -267,6 +300,7 @@ const ProfileSection = ({
               <input
                 type="date"
                 value={profileData.date_of_birth}
+                max={new Date().toISOString().slice(0, 10)}
                 onChange={(e) => setProfileData({ ...profileData, date_of_birth: e.target.value })}
                 className="w-full px-4 py-2 border border-[var(--color-border)] rounded-lg bg-[var(--color-input-bg)] text-[var(--color-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
               />
@@ -811,53 +845,64 @@ const AnalyticsSection = () => {
 
     // Filter resumes for a resume_id coming from Interviews
     const searchResumes = (r_id) => {
-        let filteredResumes;
-        let Resume;
-
-        // Avoids undeclared structure errors
-        if (searchableResumes.length > 0){
-            filteredResumes = searchableResumes.filter((r) => r.id.includes(r_id));
-            Resume = filteredResumes[0];
-        } else {
-            return "None";
-        }
-        return Resume.file_name;
+        if (!r_id || !searchableResumes?.length) return 'Unavailable';
+        const match = searchableResumes.find((r) => String(r.id) === String(r_id));
+        return match?.file_name || 'Unavailable';
     };
 
     // Filter job descriptions for a jd_id coming from Interviews
     const searchJobDescriptions = (jd_id) => {
-        let filteredJobDescriptions;
-        let JD;
-
-        //Avoids undeclared structure errors
-        if (searchableJDs.length > 0) {
-            filteredJobDescriptions = searchableJDs.filter((jd) => jd.id.includes(jd_id));
-            JD = filteredJobDescriptions[0];
-        } else {
-            return "None";
-        }
-        return JD.title;
+        if (!jd_id || !searchableJDs?.length) return 'Unavailable';
+        const match = searchableJDs.find((jd) => String(jd.id) === String(jd_id));
+        return match?.title || 'Unavailable';
     };
 
     const formatDate = (dateString) => {
-    return new Date(dateString).toLocaleDateString('en-US', {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit'
-    });
-  };
+      if (!dateString) return 'Unavailable';
+      const parsed = new Date(dateString);
+      if (Number.isNaN(parsed.getTime())) return 'Unavailable';
+      return parsed.toLocaleDateString('en-US', {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    };
+
+    const activityTimestamp = (item) => {
+      if (item?.scheduled_at) return item.scheduled_at;
+      if (item?.uploaded_at) return item.uploaded_at;
+      if (item?.created_at) return item.created_at;
+      return '';
+    };
+
+    const truncateLabel = (value, max = 48) => {
+      const text = String(value || '').trim();
+      if (!text) return 'Unavailable';
+      if (text.length <= max) return text;
+      return `${text.slice(0, max - 1)}…`;
+    };
 
     // Calculate summary statistics
     makeSearchable();
 
     // Filter for interviews with an 'ENDED' status
-    const totalInterviews = (searchableInterviews.filter((interview) => interview.status.includes("ENDED"))).length;
+    const totalInterviews = searchableInterviews.filter(
+      (interview) => String(interview.status || '').toUpperCase().includes('ENDED')
+    ).length;
     const totalResumes = resumes.length;
 
-    // Concatenated array of all Recent Activity, limited to 5 most recent
-    const recentActivity = interviews.concat(resumes, job_descriptions).slice(0,5);
+    // Newest first across interviews, resumes, and JDs
+    const recentActivity = [...interviews, ...resumes, ...job_descriptions]
+      .sort((a, b) => {
+        const aTime = new Date(activityTimestamp(a)).getTime();
+        const bTime = new Date(activityTimestamp(b)).getTime();
+        const safeA = Number.isNaN(aTime) ? 0 : aTime;
+        const safeB = Number.isNaN(bTime) ? 0 : bTime;
+        return safeB - safeA;
+      })
+      .slice(0, 5);
 
     return (
     <div className="space-y-6">
@@ -907,148 +952,98 @@ const AnalyticsSection = () => {
           </h3>
         </div>
       ) : (
-          // Main Activity Info
-         <div className="space-y-4">
-          {recentActivity.map((ra) => (
-              //scheduled_at attribute is only present in an Interview */}
-              ra.scheduled_at ? (
-              <div key={ra.id}
-                className="bg-[var(--color-card)] border border-[var(--color-border)] rounded-lg p-6 hover:shadow-md transition-shadow">
-                <div className="flex items-center justify-between mb-4">
-                    <h3 className="font-semibold text-[var(--color-text-primary)] text-lg">
-                 Interview Created
+          <div className="space-y-4">
+            {recentActivity.map((ra) => {
+              const isInterview = Boolean(ra.scheduled_at);
+              const isJobDescription = Boolean(ra.title) && !isInterview;
+              const heading = isInterview
+                ? 'Interview Created'
+                : isJobDescription
+                  ? 'Job Description Uploaded'
+                  : 'Resume Uploaded';
+              const when = formatDate(activityTimestamp(ra));
+              const resumeLabel = isInterview
+                ? searchResumes(ra.resume_id)
+                : ra.file_name;
+              const jdLabel = isInterview
+                ? searchJobDescriptions(ra.jd_id)
+                : ra.title;
+              const descriptionPreview = isJobDescription
+                ? truncateLabel(ra.description || '', 80)
+                : '';
+
+              return (
+                <div
+                  key={ra.id}
+                  className="bg-[var(--color-card)] border border-[var(--color-border)] rounded-lg p-6 hover:shadow-md transition-shadow"
+                >
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between mb-4">
+                    <h3 className="font-semibold text-[var(--color-text-primary)] text-lg shrink-0">
+                      {heading}
                     </h3>
-                    <div>
-                        <p className="text-sm text-[var(--color-text-secondary)]">
-                      {formatDate(ra.created_at)}
+                    <p className="text-sm text-[var(--color-text-secondary)] whitespace-nowrap">
+                      {when}
                     </p>
                   </div>
 
-                  {/* Interview Information Section */}
-                  <div className="bg-[var(--color-bg)] rounded-lg p-4 mb-4">
-                <h4 className="font-medium text-[var(--color-text-primary)] mb-3 flex items-center">
-                  <FiHash className="w-4 h-4 mr-2" />
-                  Interview Information
-                </h4>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="bg-[var(--color-bg)] rounded-lg p-4">
+                    <h4 className="font-medium text-[var(--color-text-primary)] mb-3 flex items-center">
+                      <FiHash className="w-4 h-4 mr-2 shrink-0" />
+                      {isInterview
+                        ? 'Interview Information'
+                        : isJobDescription
+                          ? 'Job Description Information'
+                          : 'Resume Information'}
+                    </h4>
 
-                    {/* Resume File Name Card */}
-                    <div className="space-y-2">
-                    <label className="text-xs font-medium text-[var(--color-text-secondary)] uppercase tracking-wide">
-                      Resume
-                    </label>
-                    <div className="flex items-center space-x-2">
-                      <p id="resume_file_name" className="flex-1 bg-[var(--color-card)] px-3 py-2 rounded text-sm font-mono text-[var(--color-text-primary)] border border-[var(--color-border)]">
-                        {searchResumes(ra.resume_id)}
-                      </p>
-                    </div>
-                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 min-w-0">
+                      {isInterview || !isJobDescription ? (
+                        <div className="space-y-2 min-w-0">
+                          <label className="text-xs font-medium text-[var(--color-text-secondary)] uppercase tracking-wide">
+                            {isInterview ? 'Resume' : 'File Name'}
+                          </label>
+                          <p
+                            title={resumeLabel || ''}
+                            className="bg-[var(--color-card)] px-3 py-2 rounded text-sm font-mono text-[var(--color-text-primary)] border border-[var(--color-border)] truncate"
+                          >
+                            {truncateLabel(resumeLabel)}
+                          </p>
+                        </div>
+                      ) : null}
 
-                    {/* Job Description Title Card */}
-                    <div className="space-y-2">
-                    <label className="text-xs font-medium text-[var(--color-text-secondary)] uppercase tracking-wide">
-                      Job Description
-                    </label>
-                    <div className="flex items-center space-x-2">
-                      <p className="flex-1 bg-[var(--color-card)] px-3 py-2 rounded text-sm font-mono text-[var(--color-text-primary)] border border-[var(--color-border)]">
-                        {searchJobDescriptions(ra.jd_id)}
-                      </p>
+                      {isInterview || isJobDescription ? (
+                        <div className="space-y-2 min-w-0">
+                          <label className="text-xs font-medium text-[var(--color-text-secondary)] uppercase tracking-wide">
+                            {isInterview ? 'Job Description' : 'Title'}
+                          </label>
+                          <p
+                            title={jdLabel || ''}
+                            className="bg-[var(--color-card)] px-3 py-2 rounded text-sm font-mono text-[var(--color-text-primary)] border border-[var(--color-border)] truncate"
+                          >
+                            {truncateLabel(jdLabel)}
+                          </p>
+                        </div>
+                      ) : null}
+
+                      {isJobDescription ? (
+                        <div className="space-y-2 min-w-0 md:col-span-2">
+                          <label className="text-xs font-medium text-[var(--color-text-secondary)] uppercase tracking-wide">
+                            Description
+                          </label>
+                          <p
+                            title={ra.description || ''}
+                            className="bg-[var(--color-card)] px-3 py-2 rounded text-sm font-mono text-[var(--color-text-primary)] border border-[var(--color-border)] truncate"
+                          >
+                            {descriptionPreview}
+                          </p>
+                        </div>
+                      ) : null}
                     </div>
-                    </div>
-              </div>
-              </div>
-              </div>
-              </div>
-              // title attribute is only present in Job Descriptions
-              ) : ra.title ? (
-                  <div key={ra.id}
-                    className="bg-[var(--color-card)] border border-[var(--color-border)] rounded-lg p-6 hover:shadow-md transition-shadow">
-                    <div className="flex items-center justify-between mb-4 space-x-2">
-                    <h3 className="font-semibold text-[var(--color-text-primary)] text-lg">
-                    Job Description Uploaded
-                    </h3>
-                    <div>
-                        <p className="text-sm text-[var(--color-text-secondary)]">
-                      {formatDate(ra.created_at)}
-                    </p>
                   </div>
-
-                  {/* Job Description Information Section */}
-                  <div className="bg-[var(--color-bg)] rounded-lg p-4 mb-4">
-                <h4 className="font-medium text-[var(--color-text-primary)] mb-3 flex items-center">
-                  <FiHash className="w-4 h-4 mr-2" />
-                  Job Description Information
-                </h4>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-
-                  {/* Job Description Title Card */}
-                  <div className="space-y-2">
-                    <label className="text-xs font-medium text-[var(--color-text-secondary)] uppercase tracking-wide">
-                      Title
-                    </label>
-                    <div className="flex items-center space-x-2">
-                      <p className="flex-1 bg-[var(--color-card)] px-3 py-2 rounded text-sm font-mono text-[var(--color-text-primary)] border border-[var(--color-border)]">
-                        {ra.title}
-                      </p>
-                    </div>
-                    </div>
-
-                  {/* Job Description Preview Card */}
-                  <div className="space-y-2">
-                    <label className="text-xs font-medium text-[var(--color-text-secondary)] uppercase tracking-wide">
-                      Description
-                    </label>
-                    <div className="flex items-center space-x-2">
-                      <p className="flex-1 bg-[var(--color-card)] px-3 py-2 rounded text-sm font-mono text-[var(--color-text-primary)] border border-[var(--color-border)]">
-                        {/* Limited description to 35 characters */}
-                        {ra.description.slice(0,35) + "..."}
-                      </p>
-                    </div>
-                    </div>
-
-                  </div>
-                  </div>
-                  </div>
-                  </div>
-
-                  // If no title or scheduled_at attribute, activity is a Resume Upload
-              ) : (<div key={ra.id}
-                    className="bg-[var(--color-card)] border border-[var(--color-border)] rounded-lg p-6 hover:shadow-md transition-shadow">
-                    <div className="flex items-center justify-between mb-4">
-                    <h3 className="font-semibold text-[var(--color-text-primary)] text-lg">
-                    Resume Uploaded
-                    </h3>
-                    <div>
-                        <p className="text-sm text-[var(--color-text-secondary)]">
-                      {formatDate(ra.uploaded_at)}
-                    </p>
-                  </div>
-
-                  {/* Resume Information Section */}
-                  <div className="bg-[var(--color-bg)] rounded-lg p-4 mb-4">
-                <h4 className="font-medium text-[var(--color-text-primary)] mb-3 flex items-center">
-                  <FiHash className="w-4 h-4 mr-2" />
-                  Resume Information
-                </h4>
-
-                {/* Resume File Name Card */}
-                <div className="space-y-2">
-                    <label className="text-xs font-medium text-[var(--color-text-secondary)] uppercase tracking-wide">
-                      File Name
-                    </label>
-                    <div className="flex items-center space-x-2">
-                      <p className="flex-1 bg-[var(--color-card)] px-3 py-2 rounded text-sm font-mono text-[var(--color-text-primary)] border border-[var(--color-border)]">
-                        {ra.file_name}
-                      </p>
-                    </div>
-                    </div>
-
-                  </div>
-                  </div>
-                  </div>
-                  )
-          ))}
-        </div>
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
     </div>
@@ -1142,6 +1137,7 @@ function ProfilePage() {
   const [profileStatus, setProfileStatus] = useState(null);
   const [avatarFile, setAvatarFile] = useState(null);
   const [avatarPreviewTrusted, setAvatarPreviewTrusted] = useState(false);
+  const [avatarRemovePending, setAvatarRemovePending] = useState(false);
   const [savedAvatarReloadKey, setSavedAvatarReloadKey] = useState(0);
   const [avatarError, setAvatarError] = useState('');
   const [profileData, setProfileData] = useState(() => buildProfileState(user));
@@ -1170,6 +1166,13 @@ function ProfilePage() {
     setProfileData(buildProfileState(user));
   }, [user]);
 
+  // Bug 5: success banner should not stay forever.
+  useEffect(() => {
+    if (profileStatus?.tone !== 'success') return undefined;
+    const timer = setTimeout(() => setProfileStatus(null), 4000);
+    return () => clearTimeout(timer);
+  }, [profileStatus]);
+
   const navigationItems = [
     { id: 'profile', label: 'Profile', icon: FiUser, description: 'Personal information' },
     { id: 'payments', label: 'Payments', icon: FiCreditCard, description: 'Billing & subscriptions' },
@@ -1180,8 +1183,11 @@ function ProfilePage() {
   const clearAvatarDraft = () => {
     setAvatarFile(null);
     setAvatarPreviewTrusted(false);
+    setAvatarRemovePending(false);
     setAvatarError('');
   };
+
+  const buildAvatarEndpoint = () => `${getBackendOrigin()}/functions/v1/me/avatar`;
 
   const handleAvatarFileChange = (event) => {
     const file = event.target.files?.[0];
@@ -1199,9 +1205,18 @@ function ProfilePage() {
 
     setAvatarFile(file);
     setAvatarPreviewTrusted(true);
+    setAvatarRemovePending(false);
     setAvatarError('');
     setProfileStatus(null);
     event.target.value = '';
+  };
+
+  const handleAvatarRemove = () => {
+    setAvatarFile(null);
+    setAvatarPreviewTrusted(false);
+    setAvatarRemovePending(true);
+    setAvatarError('');
+    setProfileStatus(null);
   };
 
   const uploadAvatar = async (file) => {
@@ -1212,9 +1227,8 @@ function ProfilePage() {
 
     const formData = new FormData();
     formData.append('file', file);
-    formData.append('folder', `avatars/${user.id}`);
 
-    const response = await fetch(`${getBackendOrigin()}/functions/v1/upload-file`, {
+    const response = await fetch(buildAvatarEndpoint(), {
       method: 'POST',
       credentials: 'include',
       headers: {
@@ -1228,26 +1242,75 @@ function ProfilePage() {
       throw new Error(result.error || result.message || 'Failed to upload your profile picture.');
     }
 
-    return result.data?.public_url || '';
+    return {
+      publicUrl: result.data?.public_url || result.data?.relative_path || '',
+      user: result.user || null,
+    };
+  };
+
+  const deleteAvatar = async () => {
+    const session = await getSession();
+    if (!session?.access_token || !user?.id) {
+      throw new Error('Please sign in again before updating your profile picture.');
+    }
+
+    const response = await fetch(buildAvatarEndpoint(), {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: {
+        ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+      },
+    });
+
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.success) {
+      throw new Error(result.error || result.message || 'Failed to remove your profile picture.');
+    }
+    return result.user || null;
   };
 
   const handleSave = async () => {
     setLoading(true);
     setProfileStatus(null);
     try {
-      let nextAvatarUrl = profileData.avatar_url;
-
-      if (avatarFile) {
-        nextAvatarUrl = await uploadAvatar(avatarFile);
+      const dob = (profileData.date_of_birth || '').trim();
+      if (dob) {
+        const today = new Date().toISOString().slice(0, 10);
+        if (dob > today) {
+          setProfileStatus({
+            tone: 'error',
+            message: 'Date of birth cannot be in the future.',
+          });
+          setLoading(false);
+          return;
+        }
       }
 
-      const nextUser = await updateProfile({
+      let nextUser = null;
+      let avatarHandled = false;
+
+      if (avatarFile) {
+        const uploaded = await uploadAvatar(avatarFile);
+        nextUser = uploaded.user;
+        avatarHandled = true;
+      } else if (avatarRemovePending) {
+        nextUser = await deleteAvatar();
+        avatarHandled = true;
+      }
+
+      const profilePayload = {
         full_name: profileData.full_name.trim(),
         nickname: profileData.nickname.trim(),
-        date_of_birth: profileData.date_of_birth || null,
+        date_of_birth: dob || null,
         gender: profileData.gender || null,
-        avatar_url: nextAvatarUrl,
-      });
+      };
+      // Avatar POST/DELETE already updated storage + DB. Do not re-send avatar_url
+      // (serialized /api/files/... vs relative path looked like a change and deleted the file).
+      if (!avatarHandled) {
+        profilePayload.avatar_url = profileData.avatar_url || '';
+      }
+
+      nextUser = await updateProfile(profilePayload);
 
       setProfileData(buildProfileState(nextUser));
       setSavedAvatarReloadKey((value) => value + 1);
@@ -1306,11 +1369,14 @@ function ProfilePage() {
         formatDate={formatDate}
         statusMessage={profileStatus?.message || ''}
         statusTone={profileStatus?.tone || 'success'}
+        setProfileStatus={setProfileStatus}
         avatarPreviewTrusted={avatarPreviewTrusted}
         savedAvatarReloadKey={savedAvatarReloadKey}
         avatarFile={avatarFile}
         avatarError={avatarError}
+        avatarRemovePending={avatarRemovePending}
         handleAvatarFileChange={handleAvatarFileChange}
+        handleAvatarRemove={handleAvatarRemove}
       />
     );
 
