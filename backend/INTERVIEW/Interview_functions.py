@@ -1658,15 +1658,94 @@ def generate_candidate_qna_response(
 
 # ===== END OF - FUCNTIONS USED FOR END OF INTERVIEW CANDIDATE QUESTION====== 
 
-# ===== BEGINING OF - FUCNTIONS USED FOR EVALUATING CANDIDATE QUESTION====== 
+# ===== BEGINING OF - FUCNTIONS USED FOR EVALUATING CANDIDATE QUESTION======
+
+_EVAL_METRIC_KEYS = (
+    "knowledge_depth",
+    "communication_clarity",
+    "confidence_tone",
+    "reasoning_ability",
+    "relevance_to_question",
+    "motivation_indicator",
+)
+_EVAL_MAX_RETRIES = 3
+
+
+def _extract_json_object(response_text: str) -> dict:
+    """Parse a JSON object from a model response (raw or embedded)."""
+    text = (response_text or "").strip()
+    if not text:
+        raise ValueError("Empty model response")
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    json_start = text.find("{")
+    json_end = text.rfind("}") + 1
+    if json_start == -1 or json_end <= 0:
+        raise ValueError("No JSON object found in response")
+    json_text = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", text[json_start:json_end])
+    parsed = json.loads(json_text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Parsed JSON is not an object")
+    return parsed
+
+
+def _coerce_metric_score(value, field_name: str) -> float:
+    score = float(value)
+    if score < 0 or score > 10:
+        raise ValueError(f"{field_name} out of range: {score}")
+    return score
+
+
+def _response_has_scores(item: dict) -> bool:
+    if not isinstance(item, dict) or item.get("evaluation_failed"):
+        return False
+    return all(key in item for key in _EVAL_METRIC_KEYS)
+
+
+def _build_incomplete_evaluation(reason: str) -> dict:
+    """Honest incomplete result — never invent a mid (e.g. 5/10) score."""
+    summary = (
+        f"{reason} A reliable numeric score could not be produced. "
+        "Please complete more of the interview or try ending again. weak"
+    )
+    return {
+        "summary": summary,
+        "key_strengths": (
+            "1. No significant strengths were demonstrated due to insufficient "
+            "or unscored interview responses."
+        ),
+        "improvement_areas": (
+            "1. Answer interview questions fully so a proper evaluation can be generated.\n"
+            "2. If feedback failed to generate, end the interview again after answering."
+        ),
+        "overall_rating": None,
+        "metrics": {
+            "overall_rating": None,
+            "evaluation_incomplete": True,
+            "knowledge_depth": None,
+            "communication_clarity": None,
+            "confidence_tone": None,
+            "reasoning_ability": None,
+            "relevance_to_question": None,
+            "motivation_indicator": None,
+            "overall_emotion": "unknown",
+            "overall_emotion_summary": "Emotion could not be assessed from scored responses.",
+        },
+    }
+
 
 def analyze_individual_responses(evaluation_log, model="llama3"):
     log("analyze_individual_responses")
     analyzed = []
 
     for item in evaluation_log:
-        q = item["question"]
-        a = item["response"]
+        q = item.get("question") or ""
+        a = item.get("response") or ""
 
         prompt = f"""
             Evaluate the following interview response:
@@ -1697,53 +1776,51 @@ def analyze_individual_responses(evaluation_log, model="llama3"):
             }}
             """
 
-        try:
-            result = ollama_chat(
-                model=model,
-                messages=[{"role": "system", "content": prompt}],
-                temperature=TEMP_STRUCTURED,
-            )
-            response_text = result["message"]["content"].strip()
-            
-            # Try to extract JSON from the response
+        scored = False
+        last_error = None
+        response_text = ""
+        for attempt in range(1, _EVAL_MAX_RETRIES + 1):
             try:
-                # First, try to parse the whole response
-                parsed = json.loads(response_text)
-            except json.JSONDecodeError:
-                # If that fails, try to extract JSON from the response
-                json_start = response_text.find('{')
-                json_end = response_text.rfind('}') + 1
-                
-                if json_start != -1 and json_end != 0:
-                    json_text = response_text[json_start:json_end]
-                    parsed = json.loads(json_text)
-                else:
-                    # If no JSON found, use default values
-                    raise Exception("No JSON found in response")
-            
-            item["knowledge_depth"] = parsed.get("knowledge_depth", 5)
-            item["communication_clarity"] = parsed.get("communication_clarity", 5)
-            item["confidence_tone"] = parsed.get("confidence_tone", 5)
-            item["reasoning_ability"] = parsed.get("reasoning_ability", 5)
-            item["relevance_to_question"] = parsed.get("relevance_to_question", 5)
-            item["motivation_indicator"] = parsed.get("motivation_indicator", 5)
-            item["emotion"] = parsed.get("emotion", "neutral")
+                result = ollama_chat(
+                    model=model,
+                    messages=[{"role": "system", "content": prompt}],
+                    temperature=TEMP_STRUCTURED,
+                )
+                response_text = (result.get("message") or {}).get("content") or ""
+                response_text = response_text.strip()
+                parsed = _extract_json_object(response_text)
 
-            
-        except Exception as e:
-            print(f"[ERROR] analyze_individual_responses failed for question '{q[:50]}...': {e}")
-            print(f"[DEBUG] Response text: {response_text if 'response_text' in locals() else 'No response'}")
+                metrics = {
+                    key: _coerce_metric_score(parsed[key], key)
+                    for key in _EVAL_METRIC_KEYS
+                }
+                emotion = str(parsed.get("emotion") or "neutral").strip() or "neutral"
 
-            # Assign safe default values so JSON parsing errors don't break the flow
-            item["knowledge_depth"] = 5
-            item["communication_clarity"] = 5
-            item["confidence_tone"] = 5
-            item["reasoning_ability"] = 5
-            item["relevance_to_question"] = 5
-            item["motivation_indicator"] = 5
+                item.update(metrics)
+                item["emotion"] = emotion
+                item["overall_score"] = round(sum(metrics.values()) / len(metrics), 1)
+                item["evaluation_failed"] = False
+                scored = True
+                break
+            except Exception as exc:
+                last_error = exc
+                print(
+                    f"[WARN] analyze_individual_responses attempt {attempt}/"
+                    f"{_EVAL_MAX_RETRIES} failed for '{q[:50]}...': {exc}"
+                )
+                if response_text:
+                    print(f"[DEBUG] Response text: {response_text[:500]}")
+
+        if not scored:
+            print(
+                f"[ERROR] analyze_individual_responses exhausted retries for "
+                f"'{q[:50]}...': {last_error}"
+            )
+            item["evaluation_failed"] = True
             item["emotion"] = "unknown"
-            item["overall_score"] = 5.0  # Optional overall average placeholder
-
+            for key in _EVAL_METRIC_KEYS:
+                item.pop(key, None)
+            item.pop("overall_score", None)
 
         analyzed.append(item)
 
@@ -1753,7 +1830,58 @@ def analyze_individual_responses(evaluation_log, model="llama3"):
 def generate_final_summary_review(job_title, conversation_history, analyzed_log, model="llama3"):
     log("generate_final_summary_review")
 
+    scored_log = [item for item in (analyzed_log or []) if _response_has_scores(item)]
+    total_responses = len(scored_log)
+    if total_responses == 0:
+        reason = (
+            "Not enough scored interview answers were available for evaluation."
+            if not analyzed_log
+            else "Interview answers could not be scored after multiple evaluation attempts."
+        )
+        print(f"[WARN] generate_final_summary_review incomplete: {reason}")
+        return _build_incomplete_evaluation(reason)
+
+    avg_knowledge_depth = sum(item["knowledge_depth"] for item in scored_log) / total_responses
+    avg_communication_clarity = sum(item["communication_clarity"] for item in scored_log) / total_responses
+    avg_confidence_tone = sum(item["confidence_tone"] for item in scored_log) / total_responses
+    avg_reasoning_ability = sum(item["reasoning_ability"] for item in scored_log) / total_responses
+    avg_relevance_to_question = sum(item["relevance_to_question"] for item in scored_log) / total_responses
+    avg_motivation_indicator = sum(item["motivation_indicator"] for item in scored_log) / total_responses
+    avg_overall_rating = (
+        avg_knowledge_depth
+        + avg_communication_clarity
+        + avg_confidence_tone
+        + avg_reasoning_ability
+        + avg_relevance_to_question
+        + avg_motivation_indicator
+    ) / 6
+
+    weak_responses = sum(1 for item in scored_log if item.get("evaluation") in ["weak", "confused"])
+    strong_responses = sum(1 for item in scored_log if item.get("evaluation") in ["strong", "good"])
+    nervous_responses = sum(1 for item in scored_log if item.get("emotion") == "nervous")
+    unsure_responses = sum(1 for item in scored_log if item.get("emotion") == "unsure")
+    emotion_counts = {}
+    for item in scored_log:
+        emotion = str(item.get("emotion") or "neutral").lower()
+        emotion_counts[emotion] = emotion_counts.get(emotion, 0) + 1
+    overall_emotion = max(emotion_counts, key=emotion_counts.get) if emotion_counts else "neutral"
+
+    def build_metrics(overall_rating, overall_emotion_summary):
+        return {
+            "overall_rating": round(overall_rating, 1),
+            "evaluation_incomplete": False,
+            "knowledge_depth": round(avg_knowledge_depth, 1),
+            "communication_clarity": round(avg_communication_clarity, 1),
+            "confidence_tone": round(avg_confidence_tone, 1),
+            "reasoning_ability": round(avg_reasoning_ability, 1),
+            "relevance_to_question": round(avg_relevance_to_question, 1),
+            "motivation_indicator": round(avg_motivation_indicator, 1),
+            "overall_emotion": overall_emotion,
+            "overall_emotion_summary": overall_emotion_summary,
+        }
+
     def build_deterministic_fallback():
+        """Fallback only from real scored averages — never invent mid scores."""
         overall_rating = round(avg_overall_rating, 1)
         if overall_rating >= 7.5:
             final_label = "strong"
@@ -1768,9 +1896,13 @@ def generate_final_summary_review(job_title, conversation_history, analyzed_log,
             f"The dominant emotional tone was {overall_emotion}, with reasoning ability at {avg_reasoning_ability:.1f}/10 and relevance at {avg_relevance_to_question:.1f}/10.",
         ]
         if strong_responses:
-            summary_parts.append(f"There were {strong_responses} stronger responses that showed useful baseline capability.")
+            summary_parts.append(
+                f"There were {strong_responses} stronger responses that showed useful baseline capability."
+            )
         if weak_responses:
-            summary_parts.append(f"There were {weak_responses} weaker responses where the candidate needed more depth or specificity.")
+            summary_parts.append(
+                f"There were {weak_responses} weaker responses where the candidate needed more depth or specificity."
+            )
         summary = " ".join(summary_parts).strip()
         if not summary.endswith(final_label):
             summary = f"{summary} {final_label}"
@@ -1785,80 +1917,46 @@ def generate_final_summary_review(job_title, conversation_history, analyzed_log,
         if avg_motivation_indicator >= 6:
             strengths.append("Showed signs of motivation and interest in the role.")
         if not strengths:
-            strengths.append("Completed the interview flow and provided enough responses for a baseline evaluation.")
-            strengths.append("Showed willingness to engage with the interview process.")
+            strengths.append(
+                "No significant strengths were demonstrated due to vague or non-specific responses."
+            )
 
         improvements = []
         if avg_knowledge_depth < 6:
-            improvements.append("Improve technical depth by preparing clearer examples, concepts, and project details.")
+            improvements.append(
+                "Improve technical depth by preparing clearer examples, concepts, and project details."
+            )
         if avg_communication_clarity < 6:
-            improvements.append("Use more structured answers with context, action, and outcome to improve clarity.")
+            improvements.append(
+                "Use more structured answers with context, action, and outcome to improve clarity."
+            )
         if avg_confidence_tone < 6 or nervous_responses > 0 or unsure_responses > 0:
-            improvements.append("Practice delivery and mock interviews to improve confidence and reduce hesitation.")
+            improvements.append(
+                "Practice delivery and mock interviews to improve confidence and reduce hesitation."
+            )
         if avg_reasoning_ability < 6:
-            improvements.append("Explain the reasoning behind decisions more explicitly instead of giving short conclusions.")
+            improvements.append(
+                "Explain the reasoning behind decisions more explicitly instead of giving short conclusions."
+            )
         if avg_relevance_to_question < 6:
             improvements.append("Answer the exact question first, then support it with a concrete example.")
         if not improvements:
-            improvements.append("Continue sharpening role-specific examples to make strong answers more consistent.")
+            improvements.append(
+                "Continue sharpening role-specific examples to make strong answers more consistent."
+            )
 
         return {
             "summary": f"{summary} (Overall Rating: {overall_rating:.1f}/10)",
             "key_strengths": "\n".join(f"{idx + 1}. {item}" for idx, item in enumerate(strengths[:8])),
-            "improvement_areas": "\n".join(f"{idx + 1}. {item}" for idx, item in enumerate(improvements[:8])),
+            "improvement_areas": "\n".join(
+                f"{idx + 1}. {item}" for idx, item in enumerate(improvements[:8])
+            ),
             "overall_rating": overall_rating,
-            "metrics": {
-                "overall_rating": overall_rating,
-                "knowledge_depth": round(avg_knowledge_depth, 1),
-                "communication_clarity": round(avg_communication_clarity, 1),
-                "confidence_tone": round(avg_confidence_tone, 1),
-                "reasoning_ability": round(avg_reasoning_ability, 1),
-                "relevance_to_question": round(avg_relevance_to_question, 1),
-                "motivation_indicator": round(avg_motivation_indicator, 1),
-                "overall_emotion": overall_emotion,
-                "overall_emotion_summary": f"The candidate's overall tone was {overall_emotion}.",
-            }
+            "metrics": build_metrics(
+                overall_rating,
+                f"The candidate's overall tone was {overall_emotion}.",
+            ),
         }
-
-
-    # Calculate overall statistics for context using new detailed metrics
-    total_responses = len(analyzed_log)
-    if total_responses > 0:
-        avg_knowledge_depth = sum(item.get('knowledge_depth', 5) for item in analyzed_log) / total_responses
-        avg_communication_clarity = sum(item.get('communication_clarity', 5) for item in analyzed_log) / total_responses
-        avg_confidence_tone = sum(item.get('confidence_tone', 5) for item in analyzed_log) / total_responses
-        avg_reasoning_ability = sum(item.get('reasoning_ability', 5) for item in analyzed_log) / total_responses
-        avg_relevance_to_question = sum(item.get('relevance_to_question', 5) for item in analyzed_log) / total_responses
-        avg_motivation_indicator = sum(item.get('motivation_indicator', 5) for item in analyzed_log) / total_responses
-        avg_overall_rating = (
-            avg_knowledge_depth +
-            avg_communication_clarity +
-            avg_confidence_tone +
-            avg_reasoning_ability +
-            avg_relevance_to_question +
-            avg_motivation_indicator
-        ) / 6
-
-        weak_responses = sum(1 for item in analyzed_log if item.get('evaluation') in ['weak', 'confused'])
-        strong_responses = sum(1 for item in analyzed_log if item.get('evaluation') in ['strong', 'good'])
-        nervous_responses = sum(1 for item in analyzed_log if item.get('emotion') == 'nervous')
-        unsure_responses = sum(1 for item in analyzed_log if item.get('emotion') == 'unsure')
-        # === Derive overall emotion across all responses ===
-        emotion_counts = {}
-        for item in analyzed_log:
-            emotion = item.get("emotion", "neutral").lower()
-            emotion_counts[emotion] = emotion_counts.get(emotion, 0) + 1
-
-        # Pick the most frequent emotion
-        overall_emotion = max(emotion_counts, key=emotion_counts.get) if emotion_counts else "neutral"
-
-    else:
-        avg_knowledge_depth = avg_communication_clarity = avg_confidence_tone = 5
-        avg_reasoning_ability = avg_relevance_to_question = avg_motivation_indicator = 5
-        avg_overall_rating = 5
-        weak_responses = strong_responses = nervous_responses = unsure_responses = 0
-        overall_emotion = "neutral"  # ✅ ADD THIS LINE - Initialize overall_emotion for empty log case
-
 
     prompt = f"""
     You are an expert interview evaluator. Based on the following interaction, provide a comprehensive evaluation:
@@ -1869,7 +1967,7 @@ def generate_final_summary_review(job_title, conversation_history, analyzed_log,
     {json.dumps(conversation_history, indent=2)}
 
     And here is the evaluated log:
-    {json.dumps(analyzed_log, indent=2)}
+    {json.dumps(scored_log, indent=2)}
 
     EVALUATION STATISTICS:
     - Total Responses: {total_responses}
@@ -1930,66 +2028,46 @@ def generate_final_summary_review(job_title, conversation_history, analyzed_log,
     Be specific, constructive, and relevant to the {job_title} position. Base your analysis on the actual conversation and evaluation data provided.
     """
 
-    parsed_response = {
-        "summary": "Interview completed. Detailed AI summary was unavailable, so a fallback summary was generated.",
-        "key_strengths": "1. Completed the interview flow and answered multiple questions.\n2. Provided enough conversation data for a baseline evaluation.",
-        "improvement_areas": "1. Improve depth and specificity in answers.\n2. Practice confidence, clarity, and structured examples before the next interview.",
-        "overall_rating": avg_overall_rating,
-        "overall_emotion_summary": "Emotion summary not generated",
-    }
-
-    max_retries = 3
-    for attempt in range(max_retries):
+    last_error = None
+    for attempt in range(1, _EVAL_MAX_RETRIES + 1):
         try:
             result = ollama_chat(
                 model=model,
                 messages=[{"role": "system", "content": prompt}],
                 temperature=TEMP_STRUCTURED,
             )
-            response_text = result["message"]["content"].strip()
+            response_text = ((result.get("message") or {}).get("content") or "").strip()
+            parsed_response = _extract_json_object(response_text)
 
-            # Try to extract JSON
-            json_start = response_text.find('{')
-            json_end = response_text.rfind('}') + 1
-            if json_start != -1 and json_end != 0:
-                json_text = response_text[json_start:json_end]
-                json_text = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', json_text)
-                parsed_response = json.loads(json_text)
-            else:
-                parsed_response = json.loads(response_text)
+            summary = str(parsed_response.get("summary") or "").strip()
+            key_strengths = str(parsed_response.get("key_strengths") or "").strip()
+            improvement_areas = str(parsed_response.get("improvement_areas") or "").strip()
+            emotion_summary = str(
+                parsed_response.get("overall_emotion_summary") or ""
+            ).strip()
+            if not summary or not key_strengths or not improvement_areas:
+                raise ValueError("Summary JSON missing required text fields")
 
-            # ✅ Success → return with rating in summary
-            parsed_rating = parsed_response.get('overall_rating', avg_overall_rating)
-            try:
-                parsed_rating = float(parsed_rating)
-            except Exception:
-                parsed_rating = avg_overall_rating
+            parsed_rating = _coerce_metric_score(
+                parsed_response.get("overall_rating", avg_overall_rating),
+                "overall_rating",
+            )
             return {
-                'summary': parsed_response.get('summary', '') + f" (Overall Rating: {parsed_rating:.1f}/10)",
-                'key_strengths': parsed_response.get('key_strengths', ''),
-                'improvement_areas': parsed_response.get('improvement_areas', ''),
-                'overall_rating': parsed_rating,
-                'metrics': {
-                    "overall_rating": round(parsed_rating, 1),
-                    "knowledge_depth": round(avg_knowledge_depth, 1),
-                    "communication_clarity": round(avg_communication_clarity, 1),
-                    "confidence_tone": round(avg_confidence_tone, 1),
-                    "reasoning_ability": round(avg_reasoning_ability, 1),
-                    "relevance_to_question": round(avg_relevance_to_question, 1),
-                    "motivation_indicator": round(avg_motivation_indicator, 1),
-                    "overall_emotion": overall_emotion,
-                    "overall_emotion_summary": parsed_response.get("overall_emotion_summary", "Emotion summary not generated")
-                }
+                "summary": f"{summary} (Overall Rating: {parsed_rating:.1f}/10)",
+                "key_strengths": key_strengths,
+                "improvement_areas": improvement_areas,
+                "overall_rating": parsed_rating,
+                "metrics": build_metrics(
+                    parsed_rating,
+                    emotion_summary or f"The candidate's overall tone was {overall_emotion}.",
+                ),
             }
+        except Exception as exc:
+            last_error = exc
+            print(f"[WARN] generate_final_summary_review attempt {attempt}/{_EVAL_MAX_RETRIES}: {exc}")
+            if attempt < _EVAL_MAX_RETRIES:
+                continue
+            print(f"[ERROR] generate_final_summary_review exhausted retries: {last_error}")
 
-        except Exception as e:
-            print(f"[WARN] Attempt {attempt+1}/{max_retries} failed: {e}")
-            if "Failed to connect to Ollama" in str(e):
-                return build_deterministic_fallback()
-            if attempt < max_retries - 1:
-                continue  # 🔁 retry again
-            else:
-                print("[ERROR] All retries failed")
-
-    # === Fallback if all retries fail ===
+    # Last resort: deterministic summary from real scored averages (not invented mid scores).
     return build_deterministic_fallback()

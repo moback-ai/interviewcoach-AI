@@ -148,6 +148,28 @@ def resolve_ollama_model_name(model=None):
     return requested_model
 
 
+def resolve_classifier_model_name(model=None):
+    """Cheap model for yes/no gates (doc type, technical role). Falls back to main chat model."""
+    from common.runtime_config import optional_env as runtime_optional_env
+
+    requested = (model or "").strip()
+    if requested and requested not in ("llama3", "classifier", "default"):
+        return requested
+
+    explicit = (
+        runtime_optional_env("LLM_CLASSIFIER_MODEL", "")
+        or runtime_optional_env("OPENROUTER_CLASSIFIER_MODEL", "")
+        or ""
+    ).strip()
+    if explicit:
+        return explicit
+
+    provider = (runtime_optional_env("LLM_PROVIDER", "") or "").strip().lower()
+    if provider == "openrouter":
+        return "openai/gpt-4o-mini"
+    return resolve_ollama_model_name(None)
+
+
 def clean_json_like_text(raw_text):
     # Remove JS-style comments
     raw_text = re.sub(r'//.*', '', raw_text)

@@ -7,6 +7,15 @@ const FRAME_INTERVAL_MS = 333;
 const MAX_FRAME_WIDTH = 320;
 const JPEG_QUALITY = 0.5;
 
+const resetTrackingState = (setters) => {
+  setters.setIsConnected(false);
+  setters.setIsCalibrated(false);
+  setters.setIsLooking(true);
+  setters.setError(null);
+  setters.setReadyForCalibration(false);
+  setters.setCalibrationMessage('');
+};
+
 export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => {
   const [isCalibrated, setIsCalibrated] = useState(false);
   const [isLooking, setIsLooking] = useState(true);
@@ -14,7 +23,7 @@ export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => 
   const [error, setError] = useState(null);
   const [readyForCalibration, setReadyForCalibration] = useState(false);
   const [calibrationMessage, setCalibrationMessage] = useState('');
-  
+
   const socketRef = useRef(null);
   const videoRef = useRef(null);
   const frameIntervalRef = useRef(null);
@@ -22,6 +31,11 @@ export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => 
   const sendingFramesRef = useRef(true);
   const hasInitializedRef = useRef(false);
   const canvasRef = useRef(null);
+  const enabledRef = useRef(enabled);
+  const onCalibrationSuccessRef = useRef(onCalibrationSuccess);
+
+  enabledRef.current = enabled;
+  onCalibrationSuccessRef.current = onCalibrationSuccess;
 
   const captureFrame = useCallback(() => {
     const video = videoRef.current;
@@ -51,14 +65,39 @@ export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => 
     }
   }, []);
 
+  const disconnectSocket = useCallback(() => {
+    stopFrameSending();
+    sendingFramesRef.current = false;
+    calibrateModeRef.current = false;
+    hasInitializedRef.current = false;
+    const socket = socketRef.current;
+    socketRef.current = null;
+    if (socket) {
+      try {
+        socket.removeAllListeners();
+        socket.disconnect();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    resetTrackingState({
+      setIsConnected,
+      setIsCalibrated,
+      setIsLooking,
+      setError,
+      setReadyForCalibration,
+      setCalibrationMessage,
+    });
+  }, [stopFrameSending]);
+
   const startFrameSending = useCallback(() => {
-    if (!enabled || !socketRef.current || !sendingFramesRef.current) {
+    if (!enabledRef.current || !socketRef.current || !sendingFramesRef.current) {
       return;
     }
 
     stopFrameSending();
     frameIntervalRef.current = setInterval(() => {
-      if (!sendingFramesRef.current || !socketRef.current || document.hidden) {
+      if (!enabledRef.current || !sendingFramesRef.current || !socketRef.current || document.hidden) {
         return;
       }
 
@@ -77,10 +116,10 @@ export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => 
         stopFrameSending();
       }
     }, FRAME_INTERVAL_MS);
-  }, [enabled, captureFrame, stopFrameSending]);
+  }, [captureFrame, stopFrameSending]);
 
   const startCalibration = useCallback(() => {
-    if (!enabled || !socketRef.current || calibrateModeRef.current) {
+    if (!enabledRef.current || !socketRef.current || calibrateModeRef.current) {
       return;
     }
 
@@ -92,12 +131,12 @@ export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => 
     setTimeout(() => {
       calibrateModeRef.current = false;
     }, 5000);
-  }, [enabled]);
+  }, []);
 
   const checkReadyForCalibration = useCallback(() => {
-    if (!enabled || !socketRef.current) return false;
+    if (!enabledRef.current || !socketRef.current) return false;
     return readyForCalibration;
-  }, [enabled, readyForCalibration]);
+  }, [readyForCalibration]);
 
   const pauseFrameSending = useCallback(() => {
     sendingFramesRef.current = false;
@@ -105,33 +144,34 @@ export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => 
 
   const resumeFrameSending = useCallback(() => {
     sendingFramesRef.current = true;
-    if (enabled && socketRef.current && isConnected) {
+    if (enabledRef.current && socketRef.current?.connected) {
       startFrameSending();
     }
-  }, [enabled, isConnected, startFrameSending]);
+  }, [startFrameSending]);
 
   const startMonitoring = useCallback(() => {
-    if (enabled) {
+    if (enabledRef.current) {
+      sendingFramesRef.current = true;
       startFrameSending();
     }
-  }, [enabled, startFrameSending]);
+  }, [startFrameSending]);
 
   const stopMonitoring = useCallback(() => {
     stopFrameSending();
   }, [stopFrameSending]);
 
+  const clearError = useCallback(() => {
+    setError(null);
+  }, []);
+
   useEffect(() => {
     if (!enabled) {
-      if (socketRef.current) {
-        socketRef.current.disconnect();
-        socketRef.current = null;
-        setIsConnected(false);
-        setIsCalibrated(false);
-        setIsLooking(true);
-        setError(null);
-      }
-      return;
+      disconnectSocket();
+      return undefined;
     }
+
+    sendingFramesRef.current = true;
+    hasInitializedRef.current = false;
 
     const token = getAccessToken();
     const socket = io(getBackendOrigin() || window.location.origin, {
@@ -139,22 +179,21 @@ export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => 
       path: '/socket.io',
       timeout: 20000,
       forceNew: true,
-      reconnection: true,
-      reconnectionAttempts: 5,
-      reconnectionDelay: 1000,
+      // Avoid reconnect spam that keeps flashing errors after failures / disable races.
+      reconnection: false,
       withCredentials: true,
       auth: token ? { token } : {},
     });
 
     socket.on('connect', () => {
+      if (!enabledRef.current) return;
       setIsConnected(true);
       setError(null);
       if (!hasInitializedRef.current) {
         socket.emit('reset_calibration');
         hasInitializedRef.current = true;
       }
-      if (enabled && !sendingFramesRef.current) {
-        sendingFramesRef.current = true;
+      if (sendingFramesRef.current) {
         startFrameSending();
       }
     });
@@ -165,27 +204,28 @@ export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => 
     });
 
     socket.on('connect_error', () => {
+      if (!enabledRef.current) return;
       setError('Connection failed - Backend may not be running');
       setIsConnected(false);
     });
 
     socket.on('response', (data) => {
+      if (!enabledRef.current) return;
+
       if (data.error) {
         setError(data.error);
         stopFrameSending();
         return;
       }
 
-      if (error) {
-        setError(null);
-      }
+      setError(null);
 
       if (data.calibrated !== undefined) {
         if (data.calibrated) {
           setIsCalibrated(true);
           setReadyForCalibration(false);
           setCalibrationMessage('');
-          onCalibrationSuccess?.();
+          onCalibrationSuccessRef.current?.();
         } else {
           setIsCalibrated(false);
         }
@@ -213,30 +253,37 @@ export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => 
     socketRef.current = socket;
 
     return () => {
-      socket.disconnect();
-      socketRef.current = null;
+      stopFrameSending();
+      try {
+        socket.removeAllListeners();
+        socket.disconnect();
+      } catch (_) {
+        /* ignore */
+      }
+      if (socketRef.current === socket) {
+        socketRef.current = null;
+      }
     };
-  }, [enabled, stopFrameSending, startFrameSending, onCalibrationSuccess, error]);
+  }, [enabled, disconnectSocket, startFrameSending, stopFrameSending]);
 
   useEffect(() => {
     const onVisibility = () => {
       if (document.hidden) {
         stopFrameSending();
-      } else if (enabled && socketRef.current?.connected && sendingFramesRef.current) {
+      } else if (enabledRef.current && socketRef.current?.connected && sendingFramesRef.current) {
         startFrameSending();
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [enabled, startFrameSending, stopFrameSending]);
+  }, [startFrameSending, stopFrameSending]);
 
-  useEffect(() => () => {
-    stopFrameSending();
-    if (socketRef.current) {
-      socketRef.current.disconnect();
-      socketRef.current = null;
-    }
-  }, [stopFrameSending]);
+  useEffect(
+    () => () => {
+      disconnectSocket();
+    },
+    [disconnectSocket]
+  );
 
   return {
     isCalibrated,
@@ -255,5 +302,6 @@ export const useHeadTracking = (enabled = true, onCalibrationSuccess = null) => 
     captureFrame,
     startMonitoring,
     stopMonitoring,
+    clearError,
   };
 };

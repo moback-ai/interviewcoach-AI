@@ -3,7 +3,6 @@ import os
 import random
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 
 from Interview_functions import (
@@ -16,10 +15,8 @@ from Interview_functions import (
     generate_dynamic_question,
     evaluate_resume_response,
     generate_followup_question,
-    generate_interview_turn,
     generate_probe_followup,
     generate_project_turn,
-    derive_topic_areas,
     looks_like_interjection,
     classify_interjection,
     evaluate_custom_response,
@@ -30,9 +27,6 @@ from Interview_functions import (
     # ✅ REMOVED: generate_key_strengths_and_improvements - no longer needed
 )
 
-
-# Writes the next question while the current answer is being graded (saves one model call of waiting).
-_PREFETCH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="next-question")
 
 # Ask a probing follow-up after a strong answer on every Nth non-coding question.
 PROBE_EVERY = 2
@@ -70,10 +64,11 @@ class InterviewManager:
         self.interview_style = config.get("interview_style", "conversational")
         self.interviewer_name = (config.get("interviewer_name") or "Sadhan").strip() or "Sadhan"
         self.required_questions = config.get("custom_questions", [])
+        # Live interview asks this exact generated set (the one pressed for the interview).
         self.core_questions = config.get("core_questions", [])
         self.coding_requirement = config.get("coding_requirement", "")
         self.resume_text = config.get("resume_text", "") or ""
-        # Every saved practice question: banned as live questions (the candidate may have seen them).
+        # Kept for older saved sessions; live turns no longer rewrite or ban these.
         self.sample_questions = [
             (q.get("question_text") if isinstance(q, dict) else q) or ""
             for q in (config.get("core_questions") or [])
@@ -221,92 +216,10 @@ class InterviewManager:
             or self._has_asked_question(text)
         )
 
-    def _peek_next_resume_sample(self):
-        """The saved question _pop_next_resume_question would take next, without removing it."""
-        for obj in self.core_questions or []:
-            text = obj.get("question_text", "") if isinstance(obj, dict) else obj
-            if text and not self._has_asked_question(text):
-                return obj, text
-        return None, ""
-
-    def _plan_next_turn(self, last_answer, already_counted=0):
-        """Decide how the next technical question is chosen: follow the last answer, or a fresh skill area.
-
-        Every other question builds on what the candidate just said; the rest are assigned the least-covered
-        area of the role (frontend, databases, deployment...) so the interview does not stay on the headline skills.
-        """
-        if self.topic_areas is None:
-            try:
-                self.topic_areas = derive_topic_areas(self.job_title, self.job_description, self.resume_text)
-            except Exception as e:
-                print(f"[WARN] Could not derive topic areas: {e}")
-                self.topic_areas = []
-        build_on = bool((last_answer or "").strip()) and (self.resume_question_count - already_counted) % 2 == 1
-        area = None
-        if not build_on and self.topic_areas:
-            remaining = [a for a in self.topic_areas if a["area"] not in self.covered_areas]
-            if not remaining:
-                self.covered_areas = self.covered_areas[-1:]
-                remaining = [a for a in self.topic_areas if a["area"] not in self.covered_areas]
-            area = remaining[0] if remaining else None
-        return {"area": area, "build_on": build_on}
-
-    def _write_next_turn(self, sample_text, sample_obj, last_answer, history, asked, plan=None):
-        """Write (reaction, question) for the next slot from resume + JD + conversation.
-
-        The saved sample only sets the difficulty and is banned as a topic. If generation fails or
-        repeats a sample or an earlier question, the saved sample question is asked instead.
-        Safe to run in a worker thread: it only reads state.
-        """
-        difficulty = ""
-        if isinstance(sample_obj, dict):
-            difficulty = str(sample_obj.get("difficulty_level") or "")
-        for attempt in range(2):
-            reaction, candidate = generate_interview_turn(
-                self.job_title,
-                self.job_description,
-                getattr(self, "resume_text", ""),
-                difficulty,
-                history,
-                asked,
-                self.sample_questions,
-                last_answer=last_answer,
-                strict=attempt > 0,
-                target_area=(plan or {}).get("area"),
-                build_on_answer=bool((plan or {}).get("build_on")),
-            )
-            candidate = (candidate or "").strip()
-            if (
-                candidate
-                and not any(self._questions_are_similar(candidate, s) for s in self.sample_questions)
-                and not self._has_asked_question(candidate)
-            ):
-                return reaction, candidate
-        print("[WARN] Live question failed or repeated a sample; asking the saved sample question")
-        return "", sample_text
-
-    def _start_next_turn_prefetch(self, last_answer):
-        """Begin writing the next question in the background. Returns (sample_text, future, plan) or None."""
-        sample_obj, sample_text = self._peek_next_resume_sample()
-        if not sample_text or (isinstance(sample_obj, dict) and sample_obj.get("requires_code")):
-            return None
-        plan = self._plan_next_turn(last_answer)
-        future = _PREFETCH_POOL.submit(
-            self._write_next_turn,
-            sample_text,
-            sample_obj,
-            last_answer,
-            list(self.conversation_history),
-            self.asked_texts_for_prompt(),
-            plan,
-        )
-        return sample_text, future, plan
-
     def _pop_next_resume_question(self, last_answer="", prefetch=None):
-        """Move to the next saved slot and set self.current_resume_question to the live question.
+        """Ask the next question from the generated set exactly as saved.
 
-        self.last_reaction holds the interviewer's short reaction to last_answer ('' if none).
-        prefetch is the result of _start_next_turn_prefetch for this same slot, if any.
+        last_answer / prefetch are unused; kept so existing call sites do not break.
         """
         self._ensure_runtime_state()
         self.last_reaction = ""
@@ -327,33 +240,9 @@ class InterviewManager:
             self.awaiting_probe_answer = False
             self.interjection_count = 0
             self.resume_question_count += 1
-            self._mark_question_asked(question_text)
-            plan = None
-            if requires_code:
-                # Coding questions stay exactly as saved.
-                asked_text = question_text
-            elif prefetch and prefetch[0] == question_text:
-                plan = prefetch[2] if len(prefetch) > 2 else None
-                try:
-                    self.last_reaction, asked_text = prefetch[1].result()
-                except Exception as e:
-                    print(f"[WARN] Prefetched question failed: {e}")
-                    self.last_reaction, asked_text = "", question_text
-            else:
-                plan = self._plan_next_turn(last_answer, already_counted=1)  # count was bumped above
-                self.last_reaction, asked_text = self._write_next_turn(
-                    question_text,
-                    self.current_resume_question_obj,
-                    last_answer,
-                    list(self.conversation_history),
-                    self.asked_texts_for_prompt(),
-                    plan,
-                )
-            if plan and plan.get("area") and asked_text != question_text:
-                self.covered_areas.append(plan["area"]["area"])
-            self.current_resume_question = asked_text
+            self.current_resume_question = question_text
             self.current_coding_requirement = requires_code
-            self._mark_question_asked(asked_text)
+            self._mark_question_asked(question_text)
             return True
 
         self.current_resume_question_obj = None
@@ -841,12 +730,20 @@ class InterviewManager:
         if self.core_questions and self._pop_next_resume_question(last_answer=last_answer, prefetch=prefetch):
             self.resume_followup_retry_count = 0
 
-            # A short, specific reaction to what the candidate just said (written with the question),
-            # instead of a canned transition. Empty for coding questions or if generation fell back.
-            reaction = (self.last_reaction or "").strip()
-            message = (
-                f"{reaction}\n\n{self.current_resume_question}" if reaction else self.current_resume_question
-            )
+            transitions = [
+                "Great, let’s move forward.",
+                "Alright, here’s another one.",
+                "Sounds good — next question coming up.",
+                "Thanks for that! Let’s continue.",
+                "Got it. Let’s dive into the next one.",
+                "That makes sense. Here's the next one.",
+                "Perfect — moving on.",
+                "Appreciate that. Let’s go ahead.",
+                "Cool. Let’s tackle the next question.",
+                "Awesome. Here comes another one.",
+            ]
+            transition = random.choice(transitions)
+            message = f"{transition}\n\n{self.current_resume_question}"
             self.conversation_history.append({"role": "assistant", "content": message})
             return {
                 "stage": "resume_discussion",
@@ -899,12 +796,6 @@ class InterviewManager:
         if self.project_phase == "active":
             return self._handle_project_answer(user_input, on_token=on_token)
 
-        # Start writing the next question now, while the answer is graded below. Skipped when a probe
-        # may be asked instead, since the prefetched question would not be used.
-        prefetch = None
-        if not self._should_probe() or self.awaiting_probe_answer:
-            prefetch = self._start_next_turn_prefetch(user_input)
-
         # Answer to a probing follow-up: record it for feedback, then move on (no further grading loop).
         if self.awaiting_probe_answer:
             self.awaiting_probe_answer = False
@@ -914,7 +805,7 @@ class InterviewManager:
                 "response": user_input,
                 "evaluation": "probe",
             })
-            return self._advance_after_resume_answer(on_token, last_answer=user_input, prefetch=prefetch)
+            return self._advance_after_resume_answer(on_token, last_answer=user_input)
 
         result = evaluate_resume_response(self.current_resume_question, user_input)
         self.evaluation_log.append({
@@ -950,7 +841,7 @@ class InterviewManager:
                         "message": probe,
                         "requires_code": self.current_coding_requirement,
                     }
-            return self._advance_after_resume_answer(on_token, last_answer=user_input, prefetch=prefetch)
+            return self._advance_after_resume_answer(on_token, last_answer=user_input)
 
         self.resume_followup_retry_count += 1
         print(f"[DEBUG] Retry count: {self.resume_followup_retry_count}")
@@ -1229,7 +1120,11 @@ class InterviewManager:
         print(f"\nFinal Evaluation:\n{evaluation_result['summary']}")
         print(f"\nKey Strengths:\n{evaluation_result['key_strengths']}")
         print(f"\nImprovement Areas:\n{evaluation_result['improvement_areas']}")
-        print(f"\nOverall Rating: {evaluation_result['overall_rating']:.1f}/10")
+        rating = evaluation_result.get('overall_rating')
+        if rating is None:
+            print("\nOverall Rating: N/A (evaluation incomplete)")
+        else:
+            print(f"\nOverall Rating: {float(rating):.1f}/10")
         print("[INFO] Interview evaluation completed - data ready for database storage.")
 
         return {

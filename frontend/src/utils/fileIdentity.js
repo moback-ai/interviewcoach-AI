@@ -1,6 +1,6 @@
 /** User-facing copy when resume and JD uploads are the same file. */
 export const SAME_RESUME_JD_FILE_MESSAGE =
-  'Please upload a resume and a job description in their respective fields. The same file cannot be used for both.';
+  'Use different files for resume and job description.';
 
 function bufferToHex(buffer) {
   return Array.from(new Uint8Array(buffer))

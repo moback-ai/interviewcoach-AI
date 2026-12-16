@@ -83,7 +83,12 @@ function InterviewPage() {
   const [calibrationCheckTimer, setCalibrationCheckTimer] = useState(null);
   const [showCalibrationSuccess, setShowCalibrationSuccess] = useState(false);
   const readyForCalibrationRef = useRef(false);
+  const isCalibratedRef = useRef(false);
   const calibrationInProgressRef = useRef(false);
+  const lastEyeWarningAtRef = useRef(0);
+  const eyeWarningOpenRef = useRef(false);
+  // Short cooldown so look-away is enforced strictly once HT is on.
+  const EYE_WARNING_COOLDOWN_MS = 2000;
   
   const streamRef = useRef(null);
   const headTrackingEnabledRef = useRef(headTrackingEnabled);
@@ -112,17 +117,16 @@ function InterviewPage() {
   const handleCalibrationSuccess = useCallback(() => {
     setCalibrationState('success');
     setShowCalibrationSuccess(true);
-    
-    // Clear any ongoing calibration check timer
+    setShowCalibrationWarning(false);
+
+    // Clear any ongoing calibration check timer so it cannot open a second popup later.
     if (calibrationCheckTimer) {
       clearTimeout(calibrationCheckTimer);
       setCalibrationCheckTimer(null);
     }
-    // Reset the calibration progress flag
     calibrationInProgressRef.current = false;
     devLog('🎉 Calibration completed successfully');
-    
-    // Auto-hide success message after 3 seconds
+
     setTimeout(() => {
       setShowCalibrationSuccess(false);
       setCalibrationState('idle');
@@ -141,7 +145,8 @@ function InterviewPage() {
     startCalibration,
     pauseFrameSending,
     resumeFrameSending,
-    startMonitoring
+    startMonitoring,
+    clearError,
   } = useHeadTracking(headTrackingEnabled, handleCalibrationSuccess);
 
   const stopCamera = useCallback(() => {
@@ -354,45 +359,73 @@ function InterviewPage() {
   useEffect(() => () => stopCamera(), [stopCamera]);
 
 
-  // Show head tracking popup when user enables the toggle
+  // Show head tracking popup when user enables the toggle; fully reset UI when disabled.
   useEffect(() => {
     if (headTrackingEnabled && !headTrackingStarted) {
-      // Show popup when user enables head tracking
       setShowHeadTrackingPopup(true);
+      return;
     }
-  }, [headTrackingEnabled, headTrackingStarted]);
+    if (!headTrackingEnabled) {
+      setShowHeadTrackingPopup(false);
+      setHeadTrackingStarted(false);
+      setShowWarningModal(false);
+      eyeWarningOpenRef.current = false;
+      setWarningType(null);
+      setShowCalibrationWarning(false);
+      setShowCalibrationSuccess(false);
+      setCalibrationState('idle');
+      calibrationInProgressRef.current = false;
+      if (calibrationCheckTimer) {
+        clearTimeout(calibrationCheckTimer);
+        setCalibrationCheckTimer(null);
+      }
+    }
+  }, [headTrackingEnabled, headTrackingStarted, calibrationCheckTimer]);
 
-  // Handle warning modal display - show warnings immediately
+  // Strict eye-contact enforcement while HT is active and calibrated.
   useEffect(() => {
-    if (!headTrackingStarted || !headTrackingEnabled) return; // Only show warnings if head tracking is active
-
-    // Skip warning checks if warning is already displayed
-    if (showWarningModal) {
+    if (!headTrackingStarted || !headTrackingEnabled) return;
+    if (
+      eyeWarningOpenRef.current ||
+      showWarningModal ||
+      showHeadTrackingPopup ||
+      showCalibrationWarning
+    ) {
       return;
     }
 
-    // Add a small delay after warning closes to allow backend to update isLooking state
     const timeoutId = setTimeout(() => {
-      // Eye tracking warnings - show immediately when not looking
-      const warningConditionMet = isCalibrated && !isLooking;
-      devLog(`🔍 Warning condition check: isCalibrated=${isCalibrated}, !isLooking=${!isLooking}, conditionMet=${warningConditionMet}`);
-      
-      if (warningConditionMet) {
-        devLog('🚨 Showing head tracking warning (eye contact)');
-        setWarningType('eye_contact');
-        setShowWarningModal(true);
-        setCurrentMode('head_tracking');
-        // Pause monitoring while warning is shown
-        pauseFrameSending();
-      } else if (isCalibrated && isLooking) {
-        devLog('✅ User is looking at camera, no warning needed');
-      } else if (!isCalibrated) {
-        devLog('⚠️ Not calibrated yet, skipping warning check');
+      if (
+        eyeWarningOpenRef.current ||
+        showCalibrationWarning ||
+        !isCalibrated ||
+        isLooking
+      ) {
+        return;
       }
-    }, 500); // 500ms delay to allow backend to process new frames
+      const cooledDown = Date.now() - lastEyeWarningAtRef.current >= EYE_WARNING_COOLDOWN_MS;
+      if (!cooledDown) return;
+
+      eyeWarningOpenRef.current = true;
+      lastEyeWarningAtRef.current = Date.now();
+      setShowCalibrationSuccess(false); // avoid success toast + warning stacking
+      setWarningType('eye_contact');
+      setShowWarningModal(true);
+      setCurrentMode('head_tracking');
+      pauseFrameSending();
+    }, 250);
 
     return () => clearTimeout(timeoutId);
-  }, [headTrackingStarted, headTrackingEnabled, isCalibrated, isLooking, showWarningModal, pauseFrameSending]);
+  }, [
+    headTrackingStarted,
+    headTrackingEnabled,
+    isCalibrated,
+    isLooking,
+    showWarningModal,
+    showHeadTrackingPopup,
+    showCalibrationWarning,
+    pauseFrameSending,
+  ]);
 
   // Update mode when switching
   useEffect(() => {
@@ -446,79 +479,92 @@ function InterviewPage() {
 
   // Handle calibration check process
   const startCalibrationCheck = useCallback(() => {
-    // Prevent multiple calibration checks from running simultaneously
     if (calibrationInProgressRef.current) {
-      devLog('⚠️ Calibration check already in progress, skipping...');
       return;
     }
-    
-    devLog('🔍 Starting 5-second calibration check...');
+    if (isCalibratedRef.current) {
+      calibrationInProgressRef.current = false;
+      setCalibrationState('idle');
+      return;
+    }
+
     calibrationInProgressRef.current = true;
     setCalibrationState('checking');
-    
-    // Check for 5 seconds
-    const timer = setTimeout(() => {
-      devLog('⏰ 5-second check completed');
-      // Get the current readyForCalibration value at the time of check
-      const currentReadyForCalibration = readyForCalibrationRef.current;
-      devLog(`🔍 Current readyForCalibration state: ${currentReadyForCalibration}`);
-      
-      if (currentReadyForCalibration && !isCalibrated) {
-        devLog('✅ User is ready, starting calibration');
-        setCalibrationState('ready');
-        startCalibration();
-      } else if (currentReadyForCalibration && isCalibrated) {
-        devLog('✅ User is ready but already calibrated, skipping calibration');
-        setCalibrationState('idle');
-        calibrationInProgressRef.current = false;
-      } else {
-        devLog('❌ User not ready, showing warning modal');
-        setCalibrationState('error');
-        setShowCalibrationWarning(true);
-        pauseFrameSending(); // Stop sending frames
-      }
-    }, 5000);
-    
-    setCalibrationCheckTimer(timer);
-  }, [startCalibration, pauseFrameSending, isCalibrated]);
+
+    setCalibrationCheckTimer((prev) => {
+      if (prev) clearTimeout(prev);
+      return setTimeout(() => {
+        // Already calibrated mid-wait — do not open a second popup.
+        if (isCalibratedRef.current) {
+          setCalibrationState('idle');
+          calibrationInProgressRef.current = false;
+          setCalibrationCheckTimer(null);
+          return;
+        }
+
+        const currentReadyForCalibration = readyForCalibrationRef.current;
+        if (currentReadyForCalibration) {
+          setCalibrationState('ready');
+          startCalibration();
+        } else {
+          setCalibrationState('error');
+          setShowWarningModal(false);
+          eyeWarningOpenRef.current = false;
+          setShowCalibrationWarning(true);
+          pauseFrameSending();
+        }
+        setCalibrationCheckTimer(null);
+      }, 5000);
+    });
+  }, [startCalibration, pauseFrameSending]);
 
   // Handle calibration warning modal close
   const handleCalibrationWarningClose = useCallback(() => {
-    devLog('🔄 User acknowledged warning, restarting check...');
     setShowCalibrationWarning(false);
-    setCalibrationState('checking');
-    resumeFrameSending(); // Resume sending frames
-    
-    // Start another 5-second check
-    const timer = setTimeout(() => {
-      devLog('⏰ Second 5-second check completed');
-      // Get the current readyForCalibration value at the time of check
-      const currentReadyForCalibration = readyForCalibrationRef.current;
-      devLog(`🔍 Current readyForCalibration state: ${currentReadyForCalibration}`);
-      
-      if (currentReadyForCalibration && !isCalibrated) {
-        devLog('✅ User is now ready, starting calibration');
-        setCalibrationState('ready');
-        startCalibration();
-      } else if (currentReadyForCalibration && isCalibrated) {
-        devLog('✅ User is ready but already calibrated, skipping calibration');
-        setCalibrationState('idle');
-        calibrationInProgressRef.current = false;
-      } else {
-        devLog('❌ User still not ready, showing warning again');
-        setCalibrationState('error');
-        setShowCalibrationWarning(true);
-        pauseFrameSending(); // Stop sending frames again
-      }
-    }, 5000);
-    
-    setCalibrationCheckTimer(timer);
-  }, [startCalibration, pauseFrameSending, resumeFrameSending, isCalibrated]);
+    if (isCalibratedRef.current) {
+      calibrationInProgressRef.current = false;
+      setCalibrationState('idle');
+      resumeFrameSending();
+      return;
+    }
 
-  // Update ref when readyForCalibration changes
+    setCalibrationState('checking');
+    resumeFrameSending();
+
+    setCalibrationCheckTimer((prev) => {
+      if (prev) clearTimeout(prev);
+      return setTimeout(() => {
+        if (isCalibratedRef.current) {
+          setCalibrationState('idle');
+          calibrationInProgressRef.current = false;
+          setCalibrationCheckTimer(null);
+          return;
+        }
+
+        const currentReadyForCalibration = readyForCalibrationRef.current;
+        if (currentReadyForCalibration) {
+          setCalibrationState('ready');
+          startCalibration();
+        } else {
+          setCalibrationState('error');
+          setShowWarningModal(false);
+          eyeWarningOpenRef.current = false;
+          setShowCalibrationWarning(true);
+          pauseFrameSending();
+        }
+        setCalibrationCheckTimer(null);
+      }, 5000);
+    });
+  }, [startCalibration, pauseFrameSending, resumeFrameSending]);
+
+  // Keep refs in sync for timers (avoid stale closures after 5s waits).
   useEffect(() => {
     readyForCalibrationRef.current = readyForCalibration;
   }, [readyForCalibration]);
+
+  useEffect(() => {
+    isCalibratedRef.current = isCalibrated;
+  }, [isCalibrated]);
 
   // Cleanup timer on unmount
   useEffect(() => {
@@ -642,25 +688,29 @@ function InterviewPage() {
   const confirmHeadTracking = () => {
     setShowHeadTrackingPopup(false);
     setHeadTrackingStarted(true);
+    lastEyeWarningAtRef.current = 0;
     devLog('🚀 Head tracking confirmed and started');
-    
-    // Start calibration check after a short delay to allow monitoring to start
+
     setTimeout(() => {
-      devLog('⏰ Starting calibration check process...');
       startCalibrationCheck();
-    }, 1000);
+    }, 800);
+  };
+
+  const cancelHeadTrackingEnable = () => {
+    setShowHeadTrackingPopup(false);
+    setHeadTrackingEnabled(false);
+    setHeadTrackingStarted(false);
   };
 
   // Handle warning modal close
   const closeWarningModal = () => {
     setShowWarningModal(false);
-    
-    // Resume monitoring after user acknowledges warning
+    eyeWarningOpenRef.current = false;
+    lastEyeWarningAtRef.current = Date.now();
+
     setTimeout(() => {
       resumeFrameSending();
-    }, 1000); // Small delay to ensure user has time to adjust
-    
-    devLog(`✅ Monitoring resumed for ${currentMode} mode`);
+    }, 1000);
   };
 
   // Show loading while validating
@@ -714,45 +764,66 @@ function InterviewPage() {
         calibrationMessage={calibrationMessage}
         calibrationState={calibrationState}
         showCalibrationSuccess={showCalibrationSuccess}
+        onDismissError={clearError}
       />
 
-      {/* Head Tracking Confirmation Popup */}
+      {/* Head Tracking enable popup — required before monitoring starts */}
       <AnimatePresence>
         {showHeadTrackingPopup && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+            className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ht-enable-title"
           >
             <motion.div
-              initial={{ scale: 0.9, opacity: 0 }}
+              initial={{ scale: 0.94, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.9, opacity: 0 }}
-              className="bg-white dark:bg-gray-800 rounded-2xl p-6 max-w-md w-full shadow-2xl border border-gray-200 dark:border-gray-700"
+              exit={{ scale: 0.94, opacity: 0 }}
+              className="w-full max-w-md rounded-2xl border border-amber-400/40 bg-[var(--color-card)] p-6 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
             >
               <div className="text-center">
-                <div className="w-16 h-16 bg-blue-100 dark:bg-blue-900/30 rounded-full flex items-center justify-center mx-auto mb-4">
-                  <svg className="w-8 h-8 text-blue-600 dark:text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-amber-500/15">
+                  <svg className="h-8 w-8 text-amber-600 dark:text-amber-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
                   </svg>
                 </div>
-                
-                <h3 className="text-xl font-bold text-gray-900 dark:text-white mb-2">
-                  Head Tracking Ready
+
+                <h3 id="ht-enable-title" className="mb-2 text-xl font-bold text-[var(--color-text-primary)]">
+                  Turn on head tracking?
                 </h3>
-                
-                <p className="text-gray-600 dark:text-gray-300 mb-6">
-                  We're ready to start monitoring your head position and eye contact during the interview. This helps ensure professional conduct.
+
+                <p className="mb-4 text-sm leading-relaxed text-[var(--color-text-secondary)]">
+                  We’ll watch that you stay on camera and look at the lens. If you look away, you’ll get a warning to confirm before you continue.
                 </p>
-                
-                <button
-                  onClick={confirmHeadTracking}
-                  className="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 px-6 rounded-lg transition-colors duration-200 shadow-lg hover:shadow-xl"
-                >
-                  Start Head Tracking
-                </button>
+
+                <ul className="mb-6 space-y-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-input-bg)] px-4 py-3 text-left text-xs text-[var(--color-text-secondary)] sm:text-sm">
+                  <li>• Face the camera</li>
+                  <li>• Keep looking at the screen</li>
+                  <li>• You’ll need to dismiss any look-away warning</li>
+                </ul>
+
+                <div className="flex flex-col gap-2 sm:flex-row-reverse">
+                  <button
+                    type="button"
+                    onClick={confirmHeadTracking}
+                    className="w-full rounded-lg bg-amber-600 px-6 py-3 text-sm font-semibold text-white shadow-lg transition hover:bg-amber-700 sm:flex-1"
+                  >
+                    I agree, Start tracking
+                  </button>
+                  <button
+                    type="button"
+                    onClick={cancelHeadTrackingEnable}
+                    className="w-full rounded-lg border border-[var(--color-border)] bg-[var(--color-input-bg)] px-6 py-3 text-sm font-semibold text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover)] sm:flex-1"
+                  >
+                    Cancel
+                  </button>
+                </div>
               </div>
             </motion.div>
           </motion.div>
@@ -765,6 +836,7 @@ function InterviewPage() {
         onClose={closeWarningModal}
         warningType={warningType}
         headTrackingEnabled={headTrackingEnabled}
+        strict={Boolean(headTrackingEnabled && headTrackingStarted)}
       />
 
       {/* Calibration Warning Modal */}

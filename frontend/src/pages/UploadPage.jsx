@@ -58,6 +58,9 @@ function UploadPage() {
   const [jobTitle, setJobTitle] = useState('');
   const [jobDescription, setJobDescription] = useState('');
   const [parsingJobDesc, setParsingJobDesc] = useState(false);
+  const [checkingResume, setCheckingResume] = useState(false);
+  const [resumeTypeOk, setResumeTypeOk] = useState(false);
+  const [jdTypeOk, setJdTypeOk] = useState(false);
   const [jobDescParsed, setJobDescParsed] = useState(false);
   const [jobDescInputMode, setJobDescInputMode] = useState('file'); // 'file' | 'paste' | 'link'
   const [jobUrl, setJobUrl] = useState('');
@@ -77,9 +80,10 @@ function UploadPage() {
   const pendingPairContinueRef = useRef(null);
   const pendingDossierRetryRef = useRef(null);
   const lastGenerateAttemptRef = useRef(null);
-  // Document validation + "already used pair" check runs right after upload, not on Generate.
+  // Best pattern: validate early → cache → Generate reuses → re-check only when inputs change.
   const preCheckRef = useRef({ key: null, result: null, promise: null });
   const [checkedKey, setCheckedKey] = useState(null); // last input set the early check finished for
+  const [documentsValid, setDocumentsValid] = useState(false); // false until early check succeeds
   const [lastCreatedIds, setLastCreatedIds] = useState({ resumeId: null, jdId: null, questionSet: null });
   const [lastGeneratedQuestions, setLastGeneratedQuestions] = useState(null);
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
@@ -210,6 +214,9 @@ function UploadPage() {
     setJobDesc(null);
     setResumeError('');
     setJobDescError('');
+    setCheckingResume(false);
+    setResumeTypeOk(false);
+    setJdTypeOk(false);
     setJobTitle('');
     setJobDescription('');
     setJobDescParsed(false);
@@ -218,6 +225,9 @@ function UploadPage() {
     setJobUrlLoading(false);
     setIsTechnical(false);
     setCodingQuestions(0); // Add this line to reset coding questions
+    preCheckRef.current = { key: null, result: null, promise: null };
+    setCheckedKey(null);
+    setDocumentsValid(false);
     setClearCounter(prev => prev + 1);
   };
 
@@ -225,14 +235,45 @@ function UploadPage() {
     if (!file) {
       setResume(null);
       setResumeError('');
+      setResumeTypeOk(false);
+      setCheckingResume(false);
       return;
     }
     if (jobDesc && (await filesHaveSameContent(file, jobDesc))) {
       setResumeError(SAME_RESUME_JD_FILE_MESSAGE);
+      setResumeTypeOk(false);
       return;
     }
+
     setResume(file);
     setResumeError('');
+    setResumeTypeOk(false);
+    setCheckingResume(true);
+    setIsOperationInProgress(true);
+
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const result = await uploadFile('/validate-resume', formData, { timeoutMs: 90000 });
+      if (!result.success) {
+        const err = new Error(result.message || 'The uploaded file does not look like a resume.');
+        err.code = result.code || 'INVALID_RESUME';
+        throw err;
+      }
+      setResumeTypeOk(true);
+      setResumeError('');
+    } catch (error) {
+      console.error('Error validating resume:', error);
+      const raw = mapEmptyUploadFileError(
+        error instanceof Error ? error.message : String(error || '')
+      );
+      setResumeError(raw || 'This doesn’t look like a resume. Please upload the right file.');
+      setResumeTypeOk(false);
+      // Keep the file selected so the inline error sits under this field.
+    } finally {
+      setCheckingResume(false);
+      setIsOperationInProgress(false);
+    }
   };
 
   const handleJobDescUpload = async (file) => {
@@ -240,23 +281,27 @@ function UploadPage() {
       setJobDesc(null);
       setJobDescError('');
       setJobDescParsed(false);
+      setJdTypeOk(false);
       return;
     }
     if (resume && (await filesHaveSameContent(resume, file))) {
       setJobDescError(SAME_RESUME_JD_FILE_MESSAGE);
+      setJdTypeOk(false);
       return;
     }
     setJobDesc(file);
     setJobDescError('');
     setJobDescParsed(false);
+    setJdTypeOk(false);
 
-    // Automatically parse the job description file
+    // Parse + type-check immediately (do not wait for a resume).
     await parseJobDescriptionFile(file);
   };
 
   const parseJobDescriptionFile = async (file) => {
     setParsingJobDesc(true);
     setIsOperationInProgress(true); // ✅ Pause idle timeout during parsing
+    setJdTypeOk(false);
     
     try {
       // Create FormData for file upload
@@ -267,15 +312,19 @@ function UploadPage() {
       const result = await uploadFile('/parse-job-description', formData, { timeoutMs: 90000 });
 
       if (!result.success) {
-        throw new Error(result.message || 'Failed to parse job description');
+        const err = new Error(result.message || 'Failed to parse job description');
+        err.code = result.code || 'INVALID_JD';
+        throw err;
       }
 
-      // Populate the fields with parsed data
+      // Populate the fields with parsed data only after type check passed on the server.
       setJobTitle(result.data.job_title || '');
       setJobDescription(result.data.job_description || '');
       setIsTechnical(result.data.is_technical || false);
       classifiedFromFileRef.current = true;
       setJobDescParsed(true);
+      setJdTypeOk(true);
+      setJobDescError('');
       
     } catch (error) {
       console.error('Error parsing job description:', error);
@@ -283,12 +332,15 @@ function UploadPage() {
         error instanceof Error ? error.message : String(error || '')
       );
       const userMessage = /timed out|504|gateway time-out/i.test(raw)
-        ? 'Parsing took too long and the server timed out. Try a smaller PDF/DOCX, or paste the job description text in the fields below.'
+        ? 'Parsing timed out. Try a smaller file or paste the text.'
         : /job description must be at least \d+ characters/i.test(raw)
-          ? 'The uploaded job description is too short. Please add more detail about the role and try again.'
-          : raw || 'Could not read that job description file. Try another file or paste the text below.';
+          ? 'Job description is too short. Please add more detail.'
+          : raw || 'This doesn’t look like a job description. Please upload a JD or paste the posting.';
       setJobDescError(userMessage);
       setJobDescParsed(false);
+      setJdTypeOk(false);
+      setJobTitle('');
+      setJobDescription('');
       setIsTechnical(false); // Reset on error
     } finally {
       setParsingJobDesc(false);
@@ -308,6 +360,7 @@ function UploadPage() {
     setParsingJobDesc(true);
     setIsOperationInProgress(true);
     setJobDescError('');
+    setJdTypeOk(false);
 
     try {
       const backendUrl = getBackendOrigin();
@@ -331,7 +384,9 @@ function UploadPage() {
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.message || 'Failed to accept job description');
+        const err = new Error(errorData.message || 'Failed to accept job description');
+        err.code = errorData.code;
+        throw err;
       }
 
       const result = await response.json();
@@ -341,6 +396,8 @@ function UploadPage() {
         setIsTechnical(result.data.is_technical || false);
         classifiedFromFileRef.current = true;
         setJobDescParsed(true);
+        setJdTypeOk(true);
+        setJobDescError('');
       } else {
         throw new Error(result.message || 'Failed to accept job description');
       }
@@ -349,6 +406,7 @@ function UploadPage() {
       const raw = error instanceof Error ? error.message : String(error || '');
       setJobDescError(raw || 'Failed to accept job description');
       setJobDescParsed(false);
+      setJdTypeOk(false);
       setIsTechnical(false);
     } finally {
       setParsingJobDesc(false);
@@ -405,10 +463,13 @@ function UploadPage() {
           setJobDescInputMode('paste');
           setJobDescription('');
           setJobDescParsed(false);
+          setJdTypeOk(false);
         } else {
           setJobDescription(result.data.job_description || '');
           classifiedFromFileRef.current = true;
           setJobDescParsed(true);
+          setJdTypeOk(true);
+          setJobDescError('');
         }
       } else {
         throw new Error(JD_FETCH_ERROR_MESSAGE);
@@ -423,6 +484,7 @@ function UploadPage() {
       });
       setJobDescError('');
       setJobDescParsed(false);
+      setJdTypeOk(false);
       setIsTechnical(false);
     } finally {
       setJobUrlLoading(false);
@@ -664,11 +726,25 @@ function UploadPage() {
   };
 
   const showDocumentError = (error) => {
-    const msg = error instanceof Error ? error.message : String(error || '');
+    const msg = mapEmptyUploadFileError(
+      error instanceof Error ? error.message : String(error || '')
+    );
+    const code = error?.code;
+    // Field-level type failures stay inline under the upload box (no popup).
+    if (code === 'INVALID_RESUME') {
+      setResumeError(msg);
+      setResumeTypeOk(false);
+      return;
+    }
+    if (code === 'INVALID_JD') {
+      setJobDescError(msg);
+      setJdTypeOk(false);
+      return;
+    }
     setNoticeModal({
       isOpen: true,
       title: 'Invalid document',
-      message: mapEmptyUploadFileError(msg),
+      message: msg,
       variant: 'error',
       primaryLabel: 'OK',
       secondaryLabel: undefined,
@@ -676,33 +752,68 @@ function UploadPage() {
     });
   };
 
-  // Run the checks as soon as a resume file and a parsed JD are both in place.
+  // Pair / storage pre-check once each side has already passed its own type check.
   useEffect(() => {
-    const hasProfile = profileInputMode === 'skills' ? selectedSkills.length > 0 : !!resume;
+    const hasProfile = profileInputMode === 'skills'
+      ? selectedSkills.length > 0
+      : !!resume && resumeTypeOk;
     if (
       !hasProfile ||
       !jobDescParsed ||
+      !jdTypeOk ||
       !jobTitle.trim() ||
       !jobDescription.trim() ||
-      loading
+      loading ||
+      checkingResume ||
+      parsingJobDesc
     ) {
       return undefined;
     }
     const key = buildPreCheckKey();
-    if (!key || preCheckRef.current.key === key) return undefined;
+    if (!key) return undefined;
+
+    // Inputs changed: keep Generate disabled until the new check finishes.
+    if (preCheckRef.current.key !== key) {
+      setDocumentsValid(false);
+      setCheckedKey(null);
+    } else if (preCheckRef.current.result && !preCheckRef.current.promise) {
+      // Already settled for this key (e.g. after successful generate seed).
+      return undefined;
+    } else if (preCheckRef.current.key === key && preCheckRef.current.promise) {
+      // In-flight for this key — don't start a duplicate.
+      return undefined;
+    }
 
     const timer = setTimeout(async () => {
       const entry = runPreCheck(key);
       const result = await entry.promise;
-      setCheckedKey(key); // Generate stays disabled until this settles
-      if (preCheckRef.current.key !== key) return; // inputs changed meanwhile, or retry needed
-      // An invalid document is reported right away. An existing pair is NOT announced here:
-      // its popup is shown from this saved result when the user presses Generate.
-      if (result.error?.code) showDocumentError(result.error);
+      if (preCheckRef.current.key !== key) return; // inputs changed meanwhile
+      if (result?.error?.code) {
+        // Hard validation failure — keep Generate disabled until inputs change.
+        setDocumentsValid(false);
+        setCheckedKey(key);
+        showDocumentError(result.error);
+        return;
+      }
+      // Success, or transient network error (cache cleared so Generate can retry).
+      setDocumentsValid(true);
+      setCheckedKey(key);
     }, profileInputMode === 'skills' ? 1500 : 800);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resume, selectedSkills, jobTitle, jobDescription, jobDescParsed, profileInputMode, loading]);
+  }, [
+    resume,
+    selectedSkills,
+    jobTitle,
+    jobDescription,
+    jobDescParsed,
+    profileInputMode,
+    loading,
+    resumeTypeOk,
+    jdTypeOk,
+    checkingResume,
+    parsingJobDesc,
+  ]);
 
   const handleGenerateQuestions = async (e) => {
     e.preventDefault();
@@ -982,6 +1093,7 @@ function UploadPage() {
             },
           };
           setCheckedKey(doneKey);
+          setDocumentsValid(true);
         }
 
       } catch (error) {
@@ -1323,8 +1435,9 @@ function UploadPage() {
   };
 
   const preCheckReady =
-    (profileInputMode === 'skills' ? selectedSkills.length > 0 : !!resume) &&
+    (profileInputMode === 'skills' ? selectedSkills.length > 0 : !!resume && resumeTypeOk) &&
     jobDescParsed &&
+    jdTypeOk &&
     !!jobTitle.trim() &&
     !!jobDescription.trim();
   const currentPreCheckKey = preCheckReady ? buildPreCheckKey() : null;
@@ -1332,9 +1445,21 @@ function UploadPage() {
 
   const canGenerateQuestions = useMemo(() => {
     const hasProfile = profileInputMode === 'resume'
-      ? !!resume
+      ? !!resume && resumeTypeOk
       : selectedSkills.length > 0;
-    if (!hasProfile || !jobTitle.trim() || !jobDescription.trim() || !jobDescParsed || loading || parsingJobDesc || jobUrlLoading || precheckPending) {
+    if (
+      !hasProfile
+      || !jobTitle.trim()
+      || !jobDescription.trim()
+      || !jobDescParsed
+      || !jdTypeOk
+      || loading
+      || parsingJobDesc
+      || checkingResume
+      || jobUrlLoading
+      || precheckPending
+      || !documentsValid
+    ) {
       return false;
     }
 
@@ -1351,10 +1476,14 @@ function UploadPage() {
     jobTitle,
     jobDescription,
     jobDescParsed,
+    jdTypeOk,
+    resumeTypeOk,
     loading,
     parsingJobDesc,
+    checkingResume,
     jobUrlLoading,
     precheckPending,
+    documentsValid,
     splitMode,
     blendMode,
     easyQuestions,
@@ -1363,7 +1492,7 @@ function UploadPage() {
   ]);
 
   const getDisabledReason = () => {
-    if (loading || parsingJobDesc || jobUrlLoading) {
+    if (loading || parsingJobDesc || checkingResume || jobUrlLoading) {
       return null; // Don't show message during loading/parsing
     }
     
@@ -1371,12 +1500,16 @@ function UploadPage() {
       return 'Please upload a resume to generate questions.';
     }
 
+    if (profileInputMode === 'resume' && resume && !resumeTypeOk) {
+      return 'Upload a valid resume file.';
+    }
+
     if (profileInputMode === 'skills' && selectedSkills.length === 0) {
       return 'Please add at least one skill to generate questions.';
     }
 
-    if (!jobDescParsed) {
-      return 'Please provide a job description (upload, paste, or URL).';
+    if (!jobDescParsed || !jdTypeOk) {
+      return 'Please provide a valid job description (upload, paste, or URL).';
     }
     
     if (!jobTitle.trim()) {
@@ -1385,6 +1518,14 @@ function UploadPage() {
     
     if (!jobDescription.trim()) {
       return 'Job description is required. Please enter a job description.';
+    }
+
+    if (precheckPending) {
+      return 'Almost ready…';
+    }
+
+    if (!documentsValid) {
+      return 'Fix the resume or job description before generating questions.';
     }
     
     if (splitMode && blendMode) {
@@ -1446,7 +1587,7 @@ function UploadPage() {
   };
 
   // Check if any critical operations are in progress
-  const isCriticalOperationInProgress = loading || parsingJobDesc || jobUrlLoading;
+  const isCriticalOperationInProgress = loading || parsingJobDesc || checkingResume || jobUrlLoading;
 
   // Handle beforeunload event (page refresh/close) - only block during critical operations
   useEffect(() => {
@@ -1500,6 +1641,13 @@ function UploadPage() {
   const addSkill = (skill) => {
     const trimmed = (skill || '').trim();
     if (!trimmed) return;
+
+    // Reject symbol-only entries (..., @@@) while allowing C++, C#, .NET, Node.js, etc.
+    if (!/[A-Za-z0-9]/.test(trimmed)) {
+      setSkillsError('Please enter a valid skill.');
+      setSkillsDropdownOpen(false);
+      return;
+    }
 
     if (selectedSkills.length >= MAX_SELECTED_SKILLS) {
       setSkillsError(`You can add up to ${MAX_SELECTED_SKILLS} skills only.`);
@@ -1582,6 +1730,8 @@ function UploadPage() {
                       setProfileInputMode('skills');
                       setResume(null);
                       setResumeError('');
+                      setResumeTypeOk(false);
+                      setCheckingResume(false);
                       setSkillsError('');
                     }}
                     className={`flex-1 py-2.5 px-4 text-sm font-medium rounded-lg transition ${
@@ -1607,7 +1757,17 @@ function UploadPage() {
                   dragging={dragging}
                   setDragging={setDragging}
                   type="resume"
-                  disabled={loading}
+                  disabled={loading || parsingJobDesc || jobUrlLoading}
+                  busy={Boolean(resume) && (checkingResume || (resumeTypeOk && precheckPending) || loading)}
+                  busyMessage={
+                    checkingResume
+                      ? 'Checking resume…'
+                      : loading
+                        ? 'Uploading / generating…'
+                        : precheckPending
+                          ? 'Preparing…'
+                          : ''
+                  }
                 />
               ) : (
                 <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] p-5 sm:p-6 space-y-5">
@@ -1776,7 +1936,20 @@ function UploadPage() {
                   type="job"
                   otherFileExists={!!resume}
                   multiple={false}
-                  parsing={parsingJobDesc}
+                  busy={
+                    parsingJobDesc
+                    || Boolean(jobDesc && jobDescParsed && precheckPending)
+                    || (Boolean(jobDesc) && loading)
+                  }
+                  busyMessage={
+                    parsingJobDesc
+                      ? 'Parsing job description…'
+                      : loading
+                        ? 'Uploading / generating…'
+                        : precheckPending
+                          ? 'Preparing…'
+                          : ''
+                  }
                   disabled={loading}
                 />
               )}
@@ -2254,7 +2427,12 @@ function UploadPage() {
                 </button>
                 {precheckPending && !loading && (
                   <p className="text-xs text-center text-[var(--color-text-secondary)] flex items-center justify-center gap-1.5">
-                    <FiLoader className="w-3 h-3 animate-spin" /> Checking your documents...
+                    <FiLoader className="w-3 h-3 animate-spin" /> Almost ready…
+                  </p>
+                )}
+                {!precheckPending && !documentsValid && preCheckReady && !loading && (
+                  <p className="text-xs text-center text-rose-600 dark:text-rose-300">
+                    Fix the resume or job description to enable Generate.
                   </p>
                 )}
           </form>

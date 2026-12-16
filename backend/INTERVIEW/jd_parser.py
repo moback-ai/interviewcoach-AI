@@ -376,12 +376,20 @@ def classify_if_technical_role(job_title, job_description, model="llama3"):
     technical/coding questions can be asked.
     Returns False otherwise.
     """
+    from INTERVIEW.generation_utils import resolve_classifier_model_name
+
+    model = resolve_classifier_model_name(model)
     title = (job_title or "").strip()
     description = (job_description or "").strip()
     # Keep prompt small so the model reliably returns a short JSON object.
     description_excerpt = description[:2500]
     if len(description) > 2500:
         description_excerpt += "\n...[truncated]..."
+
+    from common.role_classification import (
+        has_coding_signals,
+        is_clear_non_coding_engineering,
+    )
 
     keyword_result = _keyword_classify_technical_role(title, description)
 
@@ -398,21 +406,35 @@ or
 {{"is_technical": false}}
 
 Rules:
-- true: software/dev/data/QA automation/devops/SRE/ML eng or coding languages are required.
+- true: software/dev/data/QA automation/devops/SRE/ML eng, or coding languages (Python, Java, JS, C++, etc.) are required.
 - false: non-coding roles (HR, sales, pure PM, support without scripting).
+- false: mechanical / civil / chemical / industrial / manufacturing engineers, CAD (SolidWorks/AutoCAD), GD&T, pneumatics, machine design — unless programming/software is clearly required.
+- The words "engineer" or "automation" alone do NOT mean coding. Industrial/robotics automation without software duties is false.
 - If unsure, prefer true only when coding duties are clearly present.
 """
+
+    def _guard_llm_result(flag: bool) -> bool:
+        # Cheap models sometimes treat any "engineer" as coding; override clear CAD/ME roles.
+        if flag and is_clear_non_coding_engineering(title, description) and not has_coding_signals(
+            title, description
+        ):
+            print(
+                "[INFO] Overriding technical=true → false "
+                "(non-coding engineering role, no coding signals)"
+            )
+            return False
+        return flag
 
     try:
         response = try_ollama_chat(prompt.strip(), model=model)
         raw = ((response or {}).get("message") or {}).get("content") or ""
     except Exception as llm_error:
         print(f"[WARN] LLM technical classification call failed, using keyword fallback: {llm_error}")
-        return keyword_result
+        return _guard_llm_result(keyword_result)
 
     parsed = _parse_technical_flag(raw)
     if parsed is not None:
-        return parsed
+        return _guard_llm_result(parsed)
 
     snippet = (raw or "").strip().replace("\n", " ")[:120]
     if snippet:
@@ -422,5 +444,5 @@ Rules:
         )
     else:
         print("[WARN] LLM technical classification returned empty content; using keyword fallback.")
-    return keyword_result
+    return _guard_llm_result(keyword_result)
 

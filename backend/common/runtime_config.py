@@ -7,6 +7,20 @@ SECRET_ID_ENV = "AWS_SECRETS_MANAGER_SECRET_ID"
 REGION_ENV_CANDIDATES = ("AWS_REGION", "AWS_DEFAULT_REGION")
 ALLOW_ENV_FLAG = "RUNTIME_CONFIG_ALLOW_ENV"
 
+
+def _bootstrap_dotenv() -> None:
+    """Load backend/.env before config resolution (local dev)."""
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
+    if os.path.isfile(env_path):
+        load_dotenv(dotenv_path=env_path, override=False)
+
+
+_bootstrap_dotenv()
+
 # Only these may be set in the process environment on prod servers.
 # Everything else must live in Secrets Manager JSON.
 BOOTSTRAP_ENV_KEYS = frozenset(

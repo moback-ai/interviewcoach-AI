@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
-import { FiFileText, FiBriefcase, FiPlay, FiEye, FiRefreshCw, FiCalendar, FiBarChart2, FiSettings, FiInfo, FiAlertCircle } from 'react-icons/fi';
+import { FiFileText, FiBriefcase, FiPlay, FiEye, FiRefreshCw, FiCalendar, FiBarChart2, FiSettings, FiInfo, FiAlertCircle, FiClock } from 'react-icons/fi';
 import { useOperation } from '../contexts/OperationContext';
 import Navbar from '../components/Navbar';
 import PageWavesShell from '../components/common/PageWavesShell';
@@ -16,6 +16,11 @@ import { authFetchInit, getSession } from '../lib/authClient';
 import { downloadAuthenticatedFile } from '../utils/protectedFiles';
 import { isAuthErrorMessage, redirectToExpiredLogin } from '../utils/authInterceptor';
 import { getBackendOrigin } from '../utils/apiConfig';
+import { formatAbsoluteDateTime, formatRelativeTime } from '../utils/dateFormat';
+import {
+  countInProgressInterviewsInPairing,
+  inProgressTooltip,
+} from '../utils/interviewStatus';
 
 const parseApiJson = async (response, fallbackMessage) => {
   const contentType = response.headers.get('content-type') || '';
@@ -680,6 +685,9 @@ function DashboardPage() {
                       (sum, qs) => sum + (Array.isArray(qs.questions) ? qs.questions.length : 0),
                       0
                     );
+                    const updatedLabel = formatRelativeTime(pairing.updatedAt);
+                    const updatedTitle = formatAbsoluteDateTime(pairing.updatedAt);
+                    const inProgressCount = countInProgressInterviewsInPairing(pairing);
                     return (
                       <div className="mt-3 sm:mt-4 flex flex-wrap items-center gap-2">
                         <span className="inline-flex items-center rounded-full border border-[var(--color-border)] bg-[var(--color-input-bg)] px-2.5 py-1 text-[11px] sm:text-xs font-medium text-[var(--color-text-secondary)]">
@@ -688,6 +696,32 @@ function DashboardPage() {
                         <span className="inline-flex items-center rounded-full border border-[color-mix(in_srgb,var(--color-primary)_28%,var(--color-border))] bg-[color-mix(in_srgb,var(--color-primary)_10%,var(--color-card))] px-2.5 py-1 text-[11px] sm:text-xs font-semibold text-[var(--color-primary)]">
                           {totalQuestions} question{totalQuestions !== 1 ? 's' : ''} total
                         </span>
+                        {updatedLabel ? (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border)] bg-[var(--color-input-bg)] px-2.5 py-1 text-[11px] sm:text-xs font-medium text-[var(--color-text-secondary)]"
+                            title={updatedTitle || undefined}
+                          >
+                            <FiClock size={11} className="opacity-80" />
+                            Updated {updatedLabel}
+                          </span>
+                        ) : null}
+                        {inProgressCount > 0 ? (
+                          <span
+                            className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/50 bg-amber-500/10 px-2.5 py-1 text-[11px] sm:text-xs font-semibold text-amber-700 dark:text-amber-300"
+                            title={inProgressTooltip(inProgressCount)}
+                            aria-label={inProgressTooltip(inProgressCount)}
+                          >
+                            <span
+                              className="relative flex h-2 w-2 shrink-0"
+                              aria-hidden="true"
+                            >
+                              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-60" />
+                              <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
+                            </span>
+                            In progress
+                            {inProgressCount > 1 ? ` · ${inProgressCount}` : ''}
+                          </span>
+                        ) : null}
                       </div>
                     );
                   })()}
