@@ -92,6 +92,13 @@ def start_interview_handler():
             question_set,
             retake_from=retake_from,
         )
+    except PaymentRequiredError:
+        return jsonify({
+            "success": False,
+            "payment_required": True,
+            "message": "Payment is required to start another interview.",
+            "data": interview_quota(user_id),
+        }), 402
     except InterviewStartError as exc:
         return jsonify({"success": False, "message": str(exc)}), 400
 

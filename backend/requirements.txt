@@ -19,7 +19,6 @@ boto3>=1.34,<2
 openai>=1.99,<3
 
 # AI / ML
-ollama>=0.6.2
 faster-whisper>=1.1.0
 sentence-transformers>=3.4.0
 faiss-cpu==1.9.0.post1
@@ -32,7 +31,7 @@ pydub==0.25.1
 
 # Computer Vision
 opencv-python-headless==4.10.0.84
-mediapipe==0.10.14
+mediapipe==0.10.21
 
 # Document parsing
 PyPDF2==3.0.1

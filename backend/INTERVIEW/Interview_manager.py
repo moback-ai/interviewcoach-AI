@@ -15,6 +15,10 @@ from Interview_functions import (
     generate_dynamic_question,
     evaluate_resume_response,
     generate_followup_question,
+    generate_probe_followup,
+    generate_project_turn,
+    looks_like_interjection,
+    classify_interjection,
     evaluate_custom_response,
     generate_custom_followup,
     generate_model_answer,
@@ -24,15 +28,27 @@ from Interview_functions import (
 )
 
 
+# Ask a probing follow-up after a strong answer on every Nth non-coding question.
+PROBE_EVERY = 2
+
+# The project walkthrough comes after this many technical questions (fewer if the set is short),
+# followed by this many follow-ups written from the candidate's own explanation.
+PROJECT_AFTER_QUESTIONS = 3
+PROJECT_FOLLOWUPS = 2
+
+# How many times one question can be repeated / clarified / answered back before the next message counts as the answer.
+MAX_INTERJECTIONS = 3
+
+
 class InterviewManager:
     @classmethod
-    def from_config(cls, config, model="llama3"):
+    def from_config(cls, config, model=None):
         """Build manager without writing a temp JSON file (faster per /generate-response)."""
         instance = cls.__new__(cls)
         instance._init_new_session(model, config)
         return instance
 
-    def __init__(self, model="llama3", config_path="interview_config.json"):
+    def __init__(self, model=None, config_path="interview_config.json"):
         with open(config_path, "r") as f:
             config = json.load(f)
         self._init_new_session(model, config)
@@ -48,9 +64,17 @@ class InterviewManager:
         self.interview_style = config.get("interview_style", "conversational")
         self.interviewer_name = (config.get("interviewer_name") or "Sadhan").strip() or "Sadhan"
         self.required_questions = config.get("custom_questions", [])
+        # Live interview asks this exact generated set (the one pressed for the interview).
         self.core_questions = config.get("core_questions", [])
         self.coding_requirement = config.get("coding_requirement", "")
+        self.resume_text = config.get("resume_text", "") or ""
+        # Kept for older saved sessions; live turns no longer rewrite or ban these.
+        self.sample_questions = [
+            (q.get("question_text") if isinstance(q, dict) else q) or ""
+            for q in (config.get("core_questions") or [])
+        ]
         self.icebreakers = config.get("icebreakers", [])
+        self.total_resume_questions = len(config.get("core_questions") or [])
 
 # ========= Interview Time Limit ==================
         self.start_time = None
@@ -126,6 +150,36 @@ class InterviewManager:
             self.core_questions = []
         if not hasattr(self, "awaiting_manual_end"):
             self.awaiting_manual_end = False
+        # Sessions saved before the probe / fresh-question feature do not have these.
+        if not hasattr(self, "awaiting_probe_answer"):
+            self.awaiting_probe_answer = False
+        if not hasattr(self, "probe_count"):
+            self.probe_count = 0
+        if not hasattr(self, "resume_question_count"):
+            self.resume_question_count = 0
+        if not hasattr(self, "sample_questions"):
+            self.sample_questions = []
+        if not hasattr(self, "resume_text"):
+            self.resume_text = ""
+        if not hasattr(self, "current_sample_question"):
+            self.current_sample_question = ""
+        if not hasattr(self, "last_probe_question"):
+            self.last_probe_question = ""
+        if not hasattr(self, "last_reaction"):
+            self.last_reaction = ""
+        # Sessions saved before the project walkthrough / topic rotation / interjection features.
+        if not hasattr(self, "project_phase"):
+            self.project_phase = ""  # "" -> not yet, "active" -> walkthrough in progress, "done"
+        if not hasattr(self, "project_followups_left"):
+            self.project_followups_left = 0
+        if not hasattr(self, "interjection_count"):
+            self.interjection_count = 0
+        if not hasattr(self, "topic_areas") or not isinstance(self.topic_areas, list):
+            self.topic_areas = None
+        if not hasattr(self, "covered_areas") or not isinstance(self.covered_areas, list):
+            self.covered_areas = []
+        if not hasattr(self, "total_resume_questions"):
+            self.total_resume_questions = len(self.core_questions or []) + getattr(self, "resume_question_count", 0)
 
     def _has_asked_question(self, text):
         key = self._question_key(text)
@@ -162,8 +216,13 @@ class InterviewManager:
             or self._has_asked_question(text)
         )
 
-    def _pop_next_resume_question(self):
+    def _pop_next_resume_question(self, last_answer="", prefetch=None):
+        """Ask the next question from the generated set exactly as saved.
+
+        last_answer / prefetch are unused; kept so existing call sites do not break.
+        """
         self._ensure_runtime_state()
+        self.last_reaction = ""
 
         while self.core_questions:
             self.current_resume_question_obj = self.core_questions.pop(0)
@@ -177,6 +236,10 @@ class InterviewManager:
             if not question_text or self._has_asked_question(question_text):
                 continue
 
+            self.current_sample_question = question_text
+            self.awaiting_probe_answer = False
+            self.interjection_count = 0
+            self.resume_question_count += 1
             self.current_resume_question = question_text
             self.current_coding_requirement = requires_code
             self._mark_question_asked(question_text)
@@ -186,6 +249,16 @@ class InterviewManager:
         self.current_resume_question = ""
         self.current_coding_requirement = False
         return False
+
+    def asked_texts_for_prompt(self):
+        """Readable asked-question list for prompts (asked_question_texts holds normalized keys)."""
+        return [t for t in self.asked_question_texts if t]
+
+    def _should_probe(self):
+        """One probe per question, on every PROBE_EVERY-th non-coding question."""
+        if self.current_coding_requirement or self.awaiting_probe_answer:
+            return False
+        return self.resume_question_count % PROBE_EVERY == 0
 
     def _emit_stream_text(self, on_token, text, chunk_size=24):
         if not on_token or not text:
@@ -199,6 +272,9 @@ class InterviewManager:
             self.current_resume_question,
             user_input,
             on_token=on_token,
+            conversation_history=self.conversation_history,
+            job_title=self.job_title,
+            job_description=self.job_description,
         )
         if self._is_resume_followup_repeated(followup):
             for candidate in [
@@ -562,6 +638,125 @@ class InterviewManager:
     
 # ===== BEGGINING OF - RESUME QUESTIONS DISCUSSION STAGE  =====
 
+    def _project_due(self):
+        """True once enough technical questions have been asked and the project discussion has not happened."""
+        if self.project_phase:
+            return False
+        threshold = min(PROJECT_AFTER_QUESTIONS, max(1, self.total_resume_questions // 2))
+        return self.resume_question_count >= threshold
+
+    def _ask_project_prompt(self, reaction, question):
+        """Ask a project-discussion question (walkthrough or follow-up) as the current question."""
+        self.current_resume_question = question
+        self.current_coding_requirement = False
+        self.awaiting_probe_answer = False
+        self.interjection_count = 0
+        self._mark_question_asked(question)
+        message = f"{reaction}\n\n{question}" if reaction else question
+        self.conversation_history.append({"role": "assistant", "content": message})
+        return {"stage": "resume_discussion", "message": message, "requires_code": False}
+
+    def _begin_project_walkthrough(self, last_answer=""):
+        self.project_phase = "active"
+        self.project_followups_left = PROJECT_FOLLOWUPS
+        reaction, question = generate_project_turn(
+            self.job_title,
+            getattr(self, "resume_text", ""),
+            list(self.conversation_history),
+            self.asked_texts_for_prompt(),
+            mode="walkthrough",
+            last_answer=last_answer,
+        )
+        return self._ask_project_prompt(reaction, question)
+
+    def _handle_project_answer(self, user_input, on_token=None):
+        """Candidate answered the project walkthrough or one of its follow-ups."""
+        self.evaluation_log.append({
+            "stage": "resume_probe",
+            "question": self.current_resume_question,
+            "response": user_input,
+            "evaluation": "probe",
+        })
+        if self.project_followups_left > 0:
+            mode = "followup_1" if self.project_followups_left >= PROJECT_FOLLOWUPS else "followup_2"
+            self.project_followups_left -= 1
+            reaction, question = generate_project_turn(
+                self.job_title,
+                getattr(self, "resume_text", ""),
+                list(self.conversation_history),
+                self.asked_texts_for_prompt(),
+                mode=mode,
+                last_answer=user_input,
+            )
+            return self._ask_project_prompt(reaction, question)
+        self.project_phase = "done"
+        return self._advance_after_resume_answer(on_token, last_answer=user_input)
+
+    def _respond_to_interjection(self, kind, reply, user_input):
+        """The candidate asked to repeat / clarify, or asked something back: answer it, then keep the question open."""
+        question = (
+            self.last_probe_question
+            if self.awaiting_probe_answer and self.last_probe_question
+            else self.current_resume_question
+        )
+        if kind == "REPEAT":
+            lead = random.choice([
+                "Sure, let me repeat that.",
+                "No problem, here it is again.",
+                "Of course, one more time.",
+            ])
+            message = f"{lead}\n\n{question}"
+        elif kind == "CLARIFY":
+            message = reply
+        else:
+            message = f"{reply}\n\nAnyway, back to my question: {question}"
+        self.interjection_count += 1
+        self.conversation_history.append({"role": "user", "content": user_input})
+        self.conversation_history.append({"role": "assistant", "content": message})
+        return {
+            "stage": "resume_discussion",
+            "message": message,
+            "requires_code": self.current_coding_requirement,
+        }
+
+    def _advance_after_resume_answer(self, on_token=None, last_answer="", prefetch=None):
+        """Move on after a satisfactory answer (or answered probe): next question, or candidate Q&A."""
+        self.current_resume_question = ""
+        self.awaiting_probe_answer = False
+
+        if self._project_due():
+            return self._begin_project_walkthrough(last_answer)
+
+        if self.core_questions and self._pop_next_resume_question(last_answer=last_answer, prefetch=prefetch):
+            self.resume_followup_retry_count = 0
+
+            transitions = [
+                "Great, let’s move forward.",
+                "Alright, here’s another one.",
+                "Sounds good — next question coming up.",
+                "Thanks for that! Let’s continue.",
+                "Got it. Let’s dive into the next one.",
+                "That makes sense. Here's the next one.",
+                "Perfect — moving on.",
+                "Appreciate that. Let’s go ahead.",
+                "Cool. Let’s tackle the next question.",
+                "Awesome. Here comes another one.",
+            ]
+            transition = random.choice(transitions)
+            message = f"{transition}\n\n{self.current_resume_question}"
+            self.conversation_history.append({"role": "assistant", "content": message})
+            return {
+                "stage": "resume_discussion",
+                "message": message,
+                "requires_code": self.current_coding_requirement,
+            }
+
+        # If no more resume questions, skip custom and open candidate Q&A
+        return self._begin_candidate_questions_stage(
+            on_token=on_token,
+            preface="Thanks! That wraps up the resume part.",
+        )
+
     def handle_resume_discussion_stage(self, user_input, on_token=None):
         log("handle_resume_discussion_stage")
 
@@ -582,7 +777,35 @@ class InterviewManager:
         if not user_input.strip():
             return {"stage": "resume_discussion", "message": "Take your time. I’m listening!"}
 
+        # The candidate may be asking to repeat / clarify, or asking something back: respond to that first
+        # and keep the question open instead of treating it as a (weak) answer.
+        if self.interjection_count < MAX_INTERJECTIONS and looks_like_interjection(user_input):
+            kind, reply = classify_interjection(
+                self.last_probe_question if self.awaiting_probe_answer and self.last_probe_question
+                else self.current_resume_question,
+                user_input,
+                self.job_title,
+                self.job_description,
+            )
+            print(f"[DEBUG] Candidate interjection: {kind}")
+            if kind != "ANSWER":
+                return self._respond_to_interjection(kind, reply, user_input)
+
         self.conversation_history.append({"role": "user", "content": user_input})
+
+        if self.project_phase == "active":
+            return self._handle_project_answer(user_input, on_token=on_token)
+
+        # Answer to a probing follow-up: record it for feedback, then move on (no further grading loop).
+        if self.awaiting_probe_answer:
+            self.awaiting_probe_answer = False
+            self.evaluation_log.append({
+                "stage": "resume_probe",
+                "question": self.last_probe_question,
+                "response": user_input,
+                "evaluation": "probe",
+            })
+            return self._advance_after_resume_answer(on_token, last_answer=user_input)
 
         result = evaluate_resume_response(self.current_resume_question, user_input)
         self.evaluation_log.append({
@@ -596,46 +819,29 @@ class InterviewManager:
 
         # 3. Evaluate response — weak, confused, and off_topic trigger follow-up questions
         if result == "strong":
-            self.current_resume_question = ""
-
-            # Ask the next question immediately if available
-            if self.core_questions:
-                self._pop_next_resume_question()
-                self.resume_followup_retry_count = 0
-
-                transitions = [
-                    "Great, let’s move forward.",
-                    "Alright, here’s another one.",
-                    "Sounds good — next question coming up.",
-                    "Thanks for that! Let’s continue.",
-                    "Got it. Let’s dive into the next one.",
-                    "That makes sense. Here's the next one.",
-                    "Perfect — moving on.",
-                    "Appreciate that. Let’s go ahead.",
-                    "Cool. Let’s tackle the next question.",
-                    "Awesome. Here comes another one."
-                ]
-                weak_transitions = [
-                    "Thanks, let’s move to the next one.",
-                    "Got it. I’ll continue with the next question.",
-                    "Thanks for answering. Here’s the next one.",
-                    "Understood. Let’s keep going.",
-                ]
-                transition = random.choice(transitions if result == "strong" else weak_transitions)
-
-                self.conversation_history.append({"role": "assistant", "content": self.current_resume_question})
-                return {
-                    "stage": "resume_discussion",
-                    "message": f"{transition}\n\n{self.current_resume_question}",
-                    "requires_code": self.current_coding_requirement,
-                }
-
-            # If no more resume questions, skip custom and open candidate Q&A
-            return self._begin_candidate_questions_stage(
-                on_token=on_token,
-                preface="Thanks! That wraps up the resume part.",
-            )
-
+            if self._should_probe():
+                probe = (
+                    generate_probe_followup(
+                        self.current_resume_question,
+                        user_input,
+                        self.conversation_history,
+                        self.job_title,
+                    )
+                    or ""
+                ).strip()
+                if probe and not self._is_resume_followup_repeated(probe):
+                    self.awaiting_probe_answer = True
+                    self.last_probe_question = probe
+                    self.probe_count += 1
+                    self.interjection_count = 0
+                    self._mark_question_asked(probe)
+                    self.conversation_history.append({"role": "assistant", "content": probe})
+                    return {
+                        "stage": "resume_discussion",
+                        "message": probe,
+                        "requires_code": self.current_coding_requirement,
+                    }
+            return self._advance_after_resume_answer(on_token, last_answer=user_input)
 
         self.resume_followup_retry_count += 1
         print(f"[DEBUG] Retry count: {self.resume_followup_retry_count}")
@@ -664,6 +870,7 @@ class InterviewManager:
 
         # 4. Ask follow-up
         followup = self._build_resume_followup(user_input, on_token=on_token)
+        self.interjection_count = 0
         self.conversation_history.append({"role": "assistant", "content": followup})
         return {"stage": "resume_discussion", "message": followup, "requires_code": self.current_coding_requirement}
     
@@ -913,7 +1120,11 @@ class InterviewManager:
         print(f"\nFinal Evaluation:\n{evaluation_result['summary']}")
         print(f"\nKey Strengths:\n{evaluation_result['key_strengths']}")
         print(f"\nImprovement Areas:\n{evaluation_result['improvement_areas']}")
-        print(f"\nOverall Rating: {evaluation_result['overall_rating']:.1f}/10")
+        rating = evaluation_result.get('overall_rating')
+        if rating is None:
+            print("\nOverall Rating: N/A (evaluation incomplete)")
+        else:
+            print(f"\nOverall Rating: {float(rating):.1f}/10")
         print("[INFO] Interview evaluation completed - data ready for database storage.")
 
         return {

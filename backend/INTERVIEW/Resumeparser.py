@@ -15,8 +15,8 @@ except ImportError:
 
 from INTERVIEW.generation_utils import (
     ResumeParseError,
-    parse_ollama_resume_json_response,
-    try_ollama_chat,
+    parse_llm_json_response,
+    try_llm_chat,
 )
 
 ENABLE_LOGGING = True
@@ -96,7 +96,7 @@ def split_resume_into_chunks(text, max_tokens=1500, overlap=200):
         raise ImportError("Please install tiktoken: pip install tiktoken")
 
     enc = tiktoken.get_encoding("cl100k_base")
-  # You can use "gpt-3.5-turbo" if llama3 gives error
+  # Model is chosen by common.llm.settings (OPENROUTER_MODEL / BEDROCK_MODEL)
     tokens = enc.encode(text)
     print(f"[INFO] Resume token count: {len(tokens)}")
 
@@ -112,7 +112,7 @@ def split_resume_into_chunks(text, max_tokens=1500, overlap=200):
     return chunks
 
 
-def ask_ollama_for_structured_data_chunked(resume_text, model="llama3"):
+def ask_llm_for_structured_data_chunked(resume_text, model=None):
     chunks = split_resume_into_chunks(resume_text)
     merged_result = {
         "full_name": "",
@@ -194,14 +194,14 @@ def ask_ollama_for_structured_data_chunked(resume_text, model="llama3"):
         partial = None
         content = ""
         for parse_attempt in range(RESUME_CHUNK_JSON_MAX_ATTEMPTS):
-            response = try_ollama_chat(prompt, model=model)
+            response = try_llm_chat(prompt, model=model)
             content = response["message"]["content"]
             if ENABLE_LOGGING:
                 chunk_log_path = f"logs/chunk_{idx+1}_attempt_{parse_attempt + 1}.json"
                 with open(chunk_log_path, "w", encoding="utf-8") as f:
                     f.write(content)
 
-            partial = parse_ollama_resume_json_response(content)
+            partial = parse_llm_json_response(content)
             if partial is None:
                 print(
                     f"[WARNING] Chunk {idx + 1} invalid JSON "
@@ -305,7 +305,7 @@ def ask_ollama_for_structured_data_chunked(resume_text, model="llama3"):
 
     if not merged_result["summary"]:
         summary_prompt = f"Summarize this resume in 2–3 sentences as if you're describing the candidate's professional profile:\n\n{chunks[0]}"
-        summary_resp = try_ollama_chat(summary_prompt, model=model)
+        summary_resp = try_llm_chat(summary_prompt, model=model)
         merged_result["summary"] = summary_resp["message"]["content"].strip()
     merged_result["education"] = [e for e in merged_result["education"] if isinstance(e, dict) and any(e.values())]
     merged_result["projects"] = [p for p in merged_result["projects"] if isinstance(p, dict) and any(p.values())]
@@ -359,7 +359,7 @@ def _resume_has_usable_sections(structured_data):
 
 
 def build_structured_resume_fallback(resume_text):
-    """Non-LLM structured resume when Ollama parsing is empty or unavailable."""
+    """Non-LLM structured resume when LLM parsing is empty or unavailable."""
     lines = [line.strip() for line in resume_text.splitlines() if line.strip()]
     name = lines[0][:80] if lines else "Candidate"
     if len(name.split()) > 5:
@@ -411,11 +411,11 @@ def build_structured_resume_fallback(resume_text):
     }
 
 
-def parse_resume_structured(resume_text, model="llama3"):
+def parse_resume_structured(resume_text, model=None):
     """
     Primary: LLM chunked parse. Fallback: heuristic structured parse from raw text.
     """
-    structured = ask_ollama_for_structured_data_chunked(resume_text, model=model)
+    structured = ask_llm_for_structured_data_chunked(resume_text, model=model)
     if _resume_has_usable_sections(structured):
         structured["parse_source"] = structured.get("parse_source") or "llm"
         return structured

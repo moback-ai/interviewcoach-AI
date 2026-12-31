@@ -1,4 +1,4 @@
-"""Limit concurrent Ollama-heavy interview turns on the API host."""
+"""Limit concurrent LLM-heavy interview turns on the API host."""
 from __future__ import annotations
 
 import threading

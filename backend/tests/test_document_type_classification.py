@@ -1,4 +1,5 @@
 from common.document_type_classification import (
+    JD_RESUME_SWAP_MESSAGE,
     JD_TYPE_REJECT_MESSAGE,
     RESUME_TYPE_REJECT_MESSAGE,
     _parse_bool_flag,
@@ -24,11 +25,11 @@ def test_classify_resume_rejects_empty(monkeypatch):
 
 
 def test_classify_resume_llm_false(monkeypatch):
-    def fake_llm(prompt, model="llama3", max_retries=2, max_tokens=80):
+    def fake_llm(prompt, *args, **kwargs):
         return {"message": {"content": '{"is_resume": false}'}}
 
     monkeypatch.setattr(
-        "INTERVIEW.generation_utils.try_ollama_chat",
+        "INTERVIEW.generation_utils.try_llm_chat",
         fake_llm,
     )
     text = (
@@ -43,11 +44,11 @@ def test_classify_resume_llm_false(monkeypatch):
 
 
 def test_classify_resume_llm_true(monkeypatch):
-    def fake_llm(prompt, model="llama3", max_retries=2, max_tokens=80):
+    def fake_llm(prompt, *args, **kwargs):
         return {"message": {"content": '{"is_resume": true}'}}
 
     monkeypatch.setattr(
-        "INTERVIEW.generation_utils.try_ollama_chat",
+        "INTERVIEW.generation_utils.try_llm_chat",
         fake_llm,
     )
     text = (
@@ -61,11 +62,11 @@ def test_classify_resume_llm_true(monkeypatch):
 
 
 def test_classify_jd_llm_false(monkeypatch):
-    def fake_llm(prompt, model="llama3", max_retries=2, max_tokens=80):
+    def fake_llm(prompt, *args, **kwargs):
         return {"message": {"content": '{"is_job_description": false}'}}
 
     monkeypatch.setattr(
-        "INTERVIEW.generation_utils.try_ollama_chat",
+        "INTERVIEW.generation_utils.try_llm_chat",
         fake_llm,
     )
     ok, msg = classify_is_job_description(
@@ -75,3 +76,27 @@ def test_classify_jd_llm_false(monkeypatch):
     )
     assert ok is False
     assert msg == JD_TYPE_REJECT_MESSAGE
+
+
+def test_classify_jd_rejects_resume_without_llm(monkeypatch):
+    """Resume pasted into the JD field is rejected by the local dual-guard."""
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("LLM should not be called for clear resume-in-JD cases")
+
+    monkeypatch.setattr(
+        "INTERVIEW.generation_utils.try_llm_chat",
+        fail_if_called,
+    )
+    resume_text = (
+        "Jane Doe\nEmail: jane@example.com | Phone: 555-0100 | LinkedIn: linkedin.com/in/jane\n"
+        "Professional Summary\nSoftware engineer with 5 years of experience.\n"
+        "Experience\nAcme Corp — Backend Engineer (2020-2024)\n"
+        "Built APIs and microservices in Python.\n"
+        "Education\nB.S. Computer Science\n"
+        "Skills\nPython, SQL, AWS, Docker\n"
+        "Projects\nInterview coach platform"
+    )
+    ok, msg = classify_is_job_description("Jane Doe", resume_text)
+    assert ok is False
+    assert msg == JD_RESUME_SWAP_MESSAGE

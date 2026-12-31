@@ -12,6 +12,7 @@ try:
 except Exception as faiss_import_error:
     faiss = None
 from common.llm.factory import chat as llm_chat, get_llm_diagnostics
+from common.llm.settings import resolve_model
 from common.runtime_config import load_runtime_config, optional_env
 
 load_runtime_config()
@@ -29,7 +30,7 @@ faq_contents = []
 faq_cache_key = None
 
 
-def ollama_available():
+def llm_available():
     diag = get_llm_diagnostics()
     return bool(diag.get("ready"))
 
@@ -130,9 +131,9 @@ def find_relevant_sections(query, top_k=2):
 # -------------------------------
 # LLM-Based Database Query Classifier
 # -------------------------------
-def needs_db_context(user_input, model="llama3"):
+def needs_db_context(user_input, model=None):
     """
-    Use LLM to classify if the user query requires database context.
+    Use the yes/no gate model to classify if the user query requires database context.
     Returns True if database query is needed, False otherwise.
     """
     system_prompt = """
@@ -190,7 +191,7 @@ def needs_db_context(user_input, model="llama3"):
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_input}
     ]
-    if not ollama_available():
+    if not llm_available():
         keywords = (
             "my ", "me ", "account", "payment", "payments", "interview", "profile",
             "resume", "email", "name", "spent", "history", "latest", "recent"
@@ -198,7 +199,7 @@ def needs_db_context(user_input, model="llama3"):
         return any(keyword in user_input.lower() for keyword in keywords)
     
     try:
-        response = llm_chat(model=model, messages=messages)
+        response = llm_chat(model=resolve_model(model, gate=True), messages=messages)
         result = response["message"]["content"].strip().lower()
         return result == "yes"
     except Exception as e:
@@ -333,7 +334,7 @@ def format_user_context(user_data):
 # -------------------------------
 # Enhanced Generate Reply with LLM Classifier
 # -------------------------------
-def generate_support_reply(faq_sections, conversation_history, user_input, model="llama3", auth_token=None, backend_api_base=None):
+def generate_support_reply(faq_sections, conversation_history, user_input, model=None, auth_token=None, backend_api_base=None):
     """
     Generate a contextual support reply using LLM-based classification and optional user data.
     """
@@ -341,7 +342,7 @@ def generate_support_reply(faq_sections, conversation_history, user_input, model
         backend_api_base = BACKEND_API_BASE
     
     # Step 1: Classify if database context is needed
-    needs_db = needs_db_context(user_input, model)
+    needs_db = needs_db_context(user_input)
     user_context = ""
     
     print(f"[INFO] Query classification: {'DB context needed' if needs_db else 'FAQ only'}")
@@ -412,7 +413,7 @@ def generate_support_reply(faq_sections, conversation_history, user_input, model
     # conversation_history already contains the latest user message
     messages = [{"role": "system", "content": system_prompt}] + conversation_history
 
-    if not ollama_available():
+    if not llm_available():
         if user_context:
             return user_context, [title for title, _ in relevant_sections]
         if relevant_sections:
