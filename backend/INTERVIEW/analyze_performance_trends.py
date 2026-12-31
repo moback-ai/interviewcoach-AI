@@ -335,7 +335,7 @@ def calculate_numeric_summary(feedbacks):
     return numeric_summary
 
 
-def analyze_performance_with_llm(numeric_summary, model="llama3"):
+def analyze_performance_with_llm(numeric_summary, model=None):
     """
     Use LLM to generate natural language explanations based on numeric results.
     The LLM MUST NOT infer, guess, or decide any numeric values or trends.
@@ -343,7 +343,7 @@ def analyze_performance_with_llm(numeric_summary, model="llama3"):
     
     Args:
         numeric_summary: Dictionary with all computed numeric results
-        model: Ollama model to use
+        model: LLM model id (None = main model)
     
     Returns:
         Dictionary with LLM-generated natural language explanations
@@ -813,13 +813,13 @@ def generate_improved_metrics_summary(feedbacks, numeric_summary, llm_output):
     }
 
 
-def analyze_user_performance(auth_token: str, model="llama3", limit=100):
+def analyze_user_performance(auth_token: str, model=None, limit=100):
     """
     Main function to analyze a user's interview performance trends.
     
     Args:
         auth_token: User's authentication token (Bearer token)
-        model: Ollama model to use (default: "llama3")
+        model: LLM model id (default: None = main model)
         limit: Maximum number of interviews to analyze (default: 100)
     
     Returns:
@@ -858,14 +858,14 @@ def analyze_user_performance(auth_token: str, model="llama3", limit=100):
     return summary
 
 
-def analyze_performance_from_feedbacks(feedbacks, model="llama3"):
+def analyze_performance_from_feedbacks(feedbacks, model=None):
     """
     Analyze interview performance trends from provided feedbacks data.
     This function accepts feedbacks directly instead of fetching them.
     
     Args:
         feedbacks: List of feedback objects with metrics (from interview_feedback table)
-        model: Ollama model to use (default: "llama3")
+        model: LLM model id (default: None = main model)
     
     Returns:
         Dictionary with clean, frontend-friendly analysis results
@@ -1016,13 +1016,13 @@ if __name__ == "__main__":
     
     if len(sys.argv) < 2:
         print("Usage: python analyze_performance_trends.py <auth_token> [model] [limit]")
-        print("Example: python analyze_performance_trends.py eyJhbGc... llama3 50")
+        print("Example: python analyze_performance_trends.py eyJhbGc... default 50")
         print("\nNote: auth_token should be a valid application JWT token")
         print("\nAlternatively, use the API endpoint: POST /api/analyze-performance-trends")
         sys.exit(1)
     
     auth_token = sys.argv[1]
-    model = sys.argv[2] if len(sys.argv) > 2 else "llama3"
+    model = sys.argv[2] if len(sys.argv) > 2 else None
     limit = int(sys.argv[3]) if len(sys.argv) > 3 else 100
     
     # Run analysis

@@ -4,11 +4,11 @@ from __future__ import annotations
 import json
 import re
 
+from common.llm.settings import resolve_model
 from INTERVIEW.generation_utils import (
     _parse_llm_json_object,
-    resolve_ollama_model_name,
     track_token_usage,
-    try_ollama_chat,
+    try_llm_chat,
 )
 
 # Bedrock Converse override is capped at 8192 in common/llm/bedrock.py
@@ -363,7 +363,7 @@ def _call_chunk_until_complete(
                 f"questions={len(target_ids)} max_tokens={ANSWER_BATCH_MAX_TOKENS} "
                 f"dossier_cache={dossier_cache}"
             )
-            response = try_ollama_chat(
+            response = try_llm_chat(
                 prompt.strip(),
                 model=model,
                 max_tokens=ANSWER_BATCH_MAX_TOKENS,
@@ -401,7 +401,7 @@ def _call_chunk_until_complete(
 def generate_sample_answers_batch(
     dossier: dict,
     question_rows: list,
-    model: str = "llama3",
+    model: str | None = None,
     job_title: str = "",
     dossier_cache: str = "hit",
     on_answers=None,
@@ -413,7 +413,7 @@ def generate_sample_answers_batch(
     on_answers(questions), if provided, is invoked as soon as usable answers exist
     so callers can persist them before the full batch (or outer timeout) finishes.
     """
-    resolved_model = resolve_ollama_model_name(model)
+    resolved_model = resolve_model(model)
     unique = _dedupe_question_rows(question_rows)
     if not unique:
         return {"success": False, "error": "No questions found to generate answers for"}
@@ -512,7 +512,7 @@ def generate_sample_answers_batch(
             "questions": enriched,
             "questions_count": len(enriched),
             "answer_generation": stats,
-            "ollama_model": resolved_model,
+            "llm_model": resolved_model,
         }
 
     print(
@@ -525,14 +525,14 @@ def generate_sample_answers_batch(
         "questions": enriched,
         "questions_count": len(enriched),
         "answer_generation": stats,
-        "ollama_model": resolved_model,
+        "llm_model": resolved_model,
     }
 
 
 def run_generate_answers_for_question_set(
     dossier,
     question_rows,
-    model="llama3",
+    model=None,
     job_title="",
     dossier_cache="hit",
     on_answers=None,

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import Any, Iterator
 
 import requests as http_requests
 
+from common.llm.settings import llm_env, openrouter_model
 from common.runtime_config import optional_env
 
-_LOCAL_MODEL_ALIASES = ("llama3", "llama3.2:3b")
+_DIAG_LOCK = threading.Lock()
+_DIAG_CACHE: tuple[float, dict[str, Any]] | None = None
 
 
 def _api_key() -> str:
@@ -28,13 +31,16 @@ def _timeout() -> int:
 
 def resolve_chat_model(model: str | None = None) -> str:
     requested = (model or "").strip()
-    if requested and requested not in _LOCAL_MODEL_ALIASES:
+    if requested:
         return requested
-    return optional_env("OPENROUTER_CHAT_MODEL", "openai/gpt-5").strip() or "openai/gpt-5"
+    configured = openrouter_model().strip()
+    if not configured:
+        raise RuntimeError("OPENROUTER_MODEL is not set (e.g. openai/gpt-5.6-terra).")
+    return configured
 
 
 def _max_tokens(override: int | None = None) -> int:
-    raw = override if override is not None else optional_env("LLM_MAX_TOKENS", "4096")
+    raw = override if override is not None else llm_env("OPENROUTER_MAX_TOKENS", "4096")
     try:
         return max(64, int(raw or 4096))
     except (TypeError, ValueError):
@@ -42,7 +48,7 @@ def _max_tokens(override: int | None = None) -> int:
 
 
 def _temperature(override: float | None = None) -> float:
-    raw = override if override is not None else optional_env("LLM_TEMPERATURE", "0.6")
+    raw = override if override is not None else llm_env("OPENROUTER_TEMPERATURE", "0.6")
     try:
         return max(0.0, min(float(raw), 2.0))
     except (TypeError, ValueError):
@@ -221,19 +227,34 @@ class OpenRouterLLMProvider:
             if part:
                 yield part
 
-    def diagnostics(self) -> dict[str, Any]:
-        model_id = resolve_chat_model()
-        info = {
+    def diagnostics(self, *, force: bool = False) -> dict[str, Any]:
+        """Cached live probe. Health checks hit this often; model calls are billable."""
+        global _DIAG_CACHE
+        try:
+            ttl = max(0, int(llm_env("OPENROUTER_DIAGNOSTICS_CACHE_SECONDS", "120") or 120))
+        except (TypeError, ValueError):
+            ttl = 120
+        with _DIAG_LOCK:
+            now = time.time()
+            if not force and _DIAG_CACHE and now - _DIAG_CACHE[0] < ttl:
+                return dict(_DIAG_CACHE[1], cached=True)
+            info = self._probe()
+            _DIAG_CACHE = (now, info)
+            return dict(info, cached=False)
+
+    def _probe(self) -> dict[str, Any]:
+        info: dict[str, Any] = {
             "provider": self.name,
-            "model": model_id,
+            "model": openrouter_model(),
             "ready": False,
             "reachable": False,
             "error": "",
         }
         try:
+            info["model"] = resolve_chat_model()
             started = time.time()
             self.chat(
-                model=model_id,
+                model=info["model"],
                 messages=[{"role": "user", "content": "Reply with OK only."}],
                 max_tokens=64,
             )

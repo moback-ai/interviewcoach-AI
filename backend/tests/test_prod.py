@@ -31,12 +31,12 @@ class ProdProviderTests(unittest.TestCase):
 
         self.assertEqual(_provider_order(), ["openrouter", "amazon"])
 
-    def test_llm_provider_bedrock_default(self):
-        os.environ["LLM_PROVIDER"] = "bedrock"
+    def test_llm_provider_bedrock_when_only_bedrock_model_set(self):
+        os.environ["BEDROCK_MODEL"] = "apac.amazon.nova-lite-v1:0"
         runtime_config._LOADED = False
-        from common.llm.factory import _configured_provider
+        from common.llm.factory import provider_name
 
-        self.assertEqual(_configured_provider(), "bedrock")
+        self.assertEqual(provider_name(), "bedrock")
 
     @patch("common.llm.bedrock._boto3")
     def test_bedrock_chat_shape(self, mock_boto):

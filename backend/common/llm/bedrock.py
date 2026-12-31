@@ -1,18 +1,17 @@
 """Amazon Bedrock LLM provider (Converse / ConverseStream).
 
-Works with any Converse-capable model, e.g. OpenAI GPT-5.6 Terra through the
-in./global. inference profile. The model is never assumed: BEDROCK_CHAT_MODEL
-must be set, and there is no fallback to another model.
+Works with any Converse-capable model (e.g. Amazon Nova). The model is never
+assumed: BEDROCK_MODEL must be set, and there is no fallback to another model.
 
 Configuration (Secrets Manager JSON in prod, backend/.env on laptops):
   BEDROCK_REGION                     default: AWS_REGION, else ap-south-1
-  BEDROCK_CHAT_MODEL                 required — model ID or inference profile ID/ARN
-  LLM_MAX_TOKENS                     default output cap when a call passes none
-  LLM_TEMPERATURE                    default temperature when a call passes none
-  LLM_SEND_TEMPERATURE               auto (default) | true | false
-  LLM_REASONING_EFFORT               OpenAI GPT-5.x on Bedrock: none|low|medium|high|xhigh|max
+  BEDROCK_MODEL                      required — model ID or inference profile ID/ARN
+  BEDROCK_MAX_TOKENS                 default output cap when a call passes none
+  BEDROCK_TEMPERATURE                default temperature when a call passes none
+  BEDROCK_SEND_TEMPERATURE           auto (default) | true | false
+  BEDROCK_REASONING_EFFORT           OpenAI GPT-5.x on Bedrock: none|low|medium|high|xhigh|max
                                      (unset = model default; reasoning tokens use maxTokens)
-  LLM_MAX_INPUT_CHARS                reject oversized prompts before calling AWS
+  BEDROCK_MAX_INPUT_CHARS            reject oversized prompts before calling AWS
   BEDROCK_MAX_ATTEMPTS               botocore attempts incl. first (default 3)
   BEDROCK_CONNECT_TIMEOUT_SECONDS    default 5
   BEDROCK_READ_TIMEOUT_SECONDS       default 120
@@ -29,12 +28,10 @@ import threading
 import time
 from typing import Any, Iterator
 
+from common.llm.settings import bedrock_model, llm_env
 from common.runtime_config import optional_env
 
 logger = logging.getLogger(__name__)
-
-# Placeholder names callers pass meaning "use the configured default model".
-_DEFAULT_MODEL_ALIASES = frozenset({"", "llama3", "llama3.2:3b"})
 
 
 # ── Errors ────────────────────────────────────────────────────────────────
@@ -127,7 +124,7 @@ def _hint_for(cls: type[BedrockError], message: str) -> str:
     if "on-demand throughput" in lower or "inference profile" in lower:
         return (
             " Hint: this model cannot be invoked by its bare model ID in this Region; "
-            "set BEDROCK_CHAT_MODEL to an inference profile ID (e.g. a geo or global profile)."
+            "set BEDROCK_MODEL to an inference profile ID (e.g. a geo or global profile)."
         )
     if cls is BedrockAccessDeniedError:
         return (
@@ -137,7 +134,7 @@ def _hint_for(cls: type[BedrockError], message: str) -> str:
             "bedrock:InvokeModel on the account's default project ARN."
         )
     if cls is BedrockModelNotFoundError:
-        return " Hint: BEDROCK_CHAT_MODEL may be misspelled or not offered in BEDROCK_REGION."
+        return " Hint: BEDROCK_MODEL may be misspelled or not offered in BEDROCK_REGION."
     return ""
 
 
@@ -186,7 +183,7 @@ def _region() -> str:
 
 def _int_env(name: str, default: int, lo: int, hi: int) -> int:
     try:
-        return max(lo, min(int(optional_env(name, str(default)) or default), hi))
+        return max(lo, min(int(llm_env(name, str(default)) or default), hi))
     except (TypeError, ValueError):
         return default
 
@@ -197,7 +194,7 @@ def _max_tokens(override: int | None = None) -> int:
             return max(64, min(int(override), 8192))
         except (TypeError, ValueError):
             pass
-    raw = optional_env("LLM_MAX_TOKENS", optional_env("OLLAMA_NUM_PREDICT", "384"))
+    raw = llm_env("BEDROCK_MAX_TOKENS", "384")
     try:
         return max(64, min(int(raw or 384), 8192))
     except (TypeError, ValueError):
@@ -210,7 +207,7 @@ def _temperature(override: float | None = None) -> float:
             return max(0.0, min(float(override), 1.0))
         except (TypeError, ValueError):
             pass
-    raw = optional_env("LLM_TEMPERATURE", "0.6")
+    raw = llm_env("BEDROCK_TEMPERATURE", "0.6")
     try:
         return max(0.0, min(float(raw), 1.0))
     except (TypeError, ValueError):
@@ -218,7 +215,7 @@ def _temperature(override: float | None = None) -> float:
 
 
 def _send_temperature_mode() -> str:
-    mode = (optional_env("LLM_SEND_TEMPERATURE", "auto") or "auto").lower()
+    mode = (llm_env("BEDROCK_SEND_TEMPERATURE", "auto") or "auto").lower()
     return mode if mode in ("auto", "true", "false") else "auto"
 
 
@@ -232,16 +229,16 @@ def _is_openai_model(model_id: str) -> bool:
 
 def _reasoning_fields(model_id: str) -> dict[str, Any] | None:
     """additionalModelRequestFields for reasoning effort, or None to omit."""
-    effort = (optional_env("LLM_REASONING_EFFORT", "") or "").strip().lower()
+    effort = (llm_env("BEDROCK_REASONING_EFFORT", "") or "").strip().lower()
     if not effort:
         return None
     if effort not in _REASONING_EFFORTS:
         raise BedrockConfigError(
-            f"LLM_REASONING_EFFORT={effort!r} is invalid; use one of: "
+            f"BEDROCK_REASONING_EFFORT={effort!r} is invalid; use one of: "
             + ", ".join(_REASONING_EFFORTS)
         )
     if not _is_openai_model(model_id):
-        logger.warning("LLM_REASONING_EFFORT is set but model %s is not an OpenAI model; "
+        logger.warning("BEDROCK_REASONING_EFFORT is set but model %s is not an OpenAI model; "
                        "ignoring it.", model_id)
         return None
     # Converse shape for OpenAI models; a flat `reasoning_effort` is rejected.
@@ -249,15 +246,15 @@ def _reasoning_fields(model_id: str) -> dict[str, Any] | None:
 
 
 def resolve_chat_model(model: str | None = None) -> str:
-    """Explicit model wins; placeholders resolve to BEDROCK_CHAT_MODEL. No hardcoded default."""
+    """Explicit model wins; an empty value resolves to BEDROCK_MODEL. No hardcoded default."""
     requested = (model or "").strip()
-    if requested not in _DEFAULT_MODEL_ALIASES:
+    if requested:
         return requested
-    configured = optional_env("BEDROCK_CHAT_MODEL", "").strip()
+    configured = bedrock_model().strip()
     if not configured:
         raise BedrockConfigError(
-            "BEDROCK_CHAT_MODEL is not set. Set it to a verified model ID or inference "
-            "profile ID available in BEDROCK_REGION (see docs/BEDROCK_GPT56_TERRA.md)."
+            "BEDROCK_MODEL is not set. Set it to a verified model ID or inference "
+            "profile ID available in BEDROCK_REGION."
         )
     return configured
 
@@ -397,12 +394,12 @@ class BedrockLLMProvider:
         temperature: float | None,
     ) -> dict[str, Any]:
         system_blocks, converse_messages = _to_converse_messages(messages)
-        limit = _int_env("LLM_MAX_INPUT_CHARS", 400_000, 1_000, 4_000_000)
+        limit = _int_env("BEDROCK_MAX_INPUT_CHARS", 400_000, 1_000, 4_000_000)
         size = _input_chars(system_blocks, converse_messages)
         if size > limit:
             raise BedrockValidationError(
                 f"Bedrock ValidationError: prompt is {size} characters, above "
-                f"LLM_MAX_INPUT_CHARS={limit}. Trim the input before calling the model."
+                f"BEDROCK_MAX_INPUT_CHARS={limit}. Trim the input before calling the model."
             )
         inference: dict[str, Any] = {"maxTokens": _max_tokens(max_tokens)}
         if self._should_send_temperature(model_id):
@@ -437,7 +434,7 @@ class BedrockLLMProvider:
             self._no_temperature_models.add(model_id)
             logger.warning(
                 "Bedrock model %s rejected temperature; retrying without it "
-                "(set LLM_SEND_TEMPERATURE=false to skip this probe).", model_id,
+                "(set BEDROCK_SEND_TEMPERATURE=false to skip this probe).", model_id,
             )
             retry_kwargs = dict(kwargs)
             retry_kwargs["inferenceConfig"] = {
@@ -478,7 +475,7 @@ class BedrockLLMProvider:
             logger.warning(
                 "Bedrock response hit maxTokens=%s (model=%s, answer_chars=%d)%s",
                 kwargs["inferenceConfig"]["maxTokens"], model_id, len(text),
-                " — consider a lower LLM_REASONING_EFFORT" if not text else "",
+                " — consider a lower BEDROCK_REASONING_EFFORT" if not text else "",
             )
         raw_usage = response.get("usage") or {}
         usage = {
@@ -549,7 +546,7 @@ class BedrockLLMProvider:
         info: dict[str, Any] = {
             "provider": self.name,
             "region": _region(),
-            "model": optional_env("BEDROCK_CHAT_MODEL", ""),
+            "model": bedrock_model(),
             "ready": False,
             "reachable": False,
             "model_available": False,

@@ -54,10 +54,6 @@ def _usage_from_response(response, prompt_text: str = "") -> tuple[int, int, boo
         if inp is not None or out is not None:
             return int(inp or 0), int(out or 0), False
 
-    # Ollama sometimes puts counts at the top level
-    if response.get("prompt_eval_count") is not None or response.get("eval_count") is not None:
-        return int(response.get("prompt_eval_count") or 0), int(response.get("eval_count") or 0), False
-
     content = ((response.get("message") or {}).get("content") or "")
     return _estimate_tokens(prompt_text), _estimate_tokens(content), True
 
@@ -123,7 +119,7 @@ class TokenUsageTracker:
 
 @contextmanager
 def track_token_usage(label: str = "question_generation"):
-    """Context manager that records tokens for all try_ollama_chat calls inside."""
+    """Context manager that records tokens for all try_llm_chat calls inside."""
     previous = getattr(_token_tls, "tracker", None)
     tracker = TokenUsageTracker(label=label)
     _token_tls.tracker = tracker
@@ -131,43 +127,6 @@ def track_token_usage(label: str = "question_generation"):
         yield tracker
     finally:
         _token_tls.tracker = previous
-
-
-def resolve_ollama_model_name(model=None):
-    from common.runtime_config import optional_env as runtime_optional_env
-
-    configured_model = (
-        runtime_optional_env("OLLAMA_MODEL")
-        or runtime_optional_env("BEDROCK_CHAT_MODEL", "llama3.2:3b")
-    )
-
-    configured_model = (configured_model or "llama3.2:3b").strip()
-    requested_model = (model or "").strip()
-    if not requested_model or requested_model == "llama3":
-        return configured_model
-    return requested_model
-
-
-def resolve_classifier_model_name(model=None):
-    """Cheap model for yes/no gates (doc type, technical role). Falls back to main chat model."""
-    from common.runtime_config import optional_env as runtime_optional_env
-
-    requested = (model or "").strip()
-    if requested and requested not in ("llama3", "classifier", "default"):
-        return requested
-
-    explicit = (
-        runtime_optional_env("LLM_CLASSIFIER_MODEL", "")
-        or runtime_optional_env("OPENROUTER_CLASSIFIER_MODEL", "")
-        or ""
-    ).strip()
-    if explicit:
-        return explicit
-
-    provider = (runtime_optional_env("LLM_PROVIDER", "") or "").strip().lower()
-    if provider == "openrouter":
-        return "openai/gpt-4o-mini"
-    return resolve_ollama_model_name(None)
 
 
 def clean_json_like_text(raw_text):
@@ -193,7 +152,7 @@ def _strip_markdown_json_fence(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def parse_ollama_resume_json_response(content: str):
+def parse_llm_json_response(content: str):
     """
     Parse model output into a dict. Returns None if content is not valid JSON
     (after fence strip and clean_json_like_text fallback).
@@ -236,7 +195,7 @@ def extract_json_array(text):
 
 def _parse_llm_json_object(raw):
     """Parse a JSON object from LLM text (fences, trailing commas, embedded object)."""
-    return parse_ollama_resume_json_response(raw or "")
+    return parse_llm_json_response(raw or "")
 
 
 def save_json_output(data, output_path):
@@ -245,11 +204,13 @@ def save_json_output(data, output_path):
     print(f"[DONE] Parsed resume saved to: {output_path}")
 
 
-def try_ollama_chat(prompt, model="llama3", max_retries=3, max_tokens=None, temperature=None, reasoning_effort=None):
+def try_llm_chat(prompt, model=None, max_retries=3, max_tokens=None, temperature=None, reasoning_effort=None):
+    """One-prompt chat with retries. model=None uses the main model (see common/llm/settings.py)."""
     from common.llm.bedrock import is_fatal_llm_error
     from common.llm.factory import chat as llm_chat
+    from common.llm.settings import resolve_model
 
-    resolved_model = resolve_ollama_model_name(model)
+    resolved_model = resolve_model(model)
     messages = [{"role": "user", "content": prompt}]
     last_error = None
     for attempt in range(max_retries):

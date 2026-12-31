@@ -3,7 +3,6 @@ import os
 import re
 
 from common.llm.factory import chat as llm_chat, chat_stream as llm_chat_stream
-from common.llm.ollama_provider import resolve_ollama_model_name
 from common.runtime_config import optional_env as runtime_optional_env
 
 
@@ -15,23 +14,13 @@ CYAN = "\033[36m"
 RESET = "\033[0m"
 
 
-# Per-call temperatures (Bedrock and Ollama). Global LLM_TEMPERATURE remains the
+# Per-call temperatures. OPENROUTER_TEMPERATURE / BEDROCK_TEMPERATURE remain the
 # fallback when callers omit an override. Some Bedrock models (e.g. reasoning
-# models) reject non-default temperature; common/llm/bedrock.py drops it for those (see LLM_SEND_TEMPERATURE).
+# models) reject non-default temperature; common/llm/bedrock.py drops it for those (see BEDROCK_SEND_TEMPERATURE).
 TEMP_EVAL = 0.1       # classifiers / labelers (assess_*, evaluate_*)
 TEMP_STRUCTURED = 0.2  # JSON scoring / summaries
 TEMP_REPLY = 0.25      # short conversational interviewer replies
 TEMP_QUESTION = 0.35   # icebreakers, follow-ups, dynamic questions
-
-
-def _ollama_chat_options():
-    """Cap generation length for faster interview turns (override via OLLAMA_NUM_PREDICT)."""
-    raw = runtime_optional_env("OLLAMA_NUM_PREDICT", "384")
-    try:
-        num_predict = max(64, min(int(raw or 384), 1024))
-    except (TypeError, ValueError):
-        num_predict = 384
-    return {"num_predict": num_predict, "temperature": 0.6}
 
 
 def _interview_reasoning_effort():
@@ -39,7 +28,7 @@ def _interview_reasoning_effort():
     return (runtime_optional_env("INTERVIEW_REASONING_EFFORT", "minimal") or "").strip().lower() or None
 
 
-def ollama_chat(*, model, messages, temperature=None, max_tokens=None):
+def interview_chat(*, model, messages, temperature=None, max_tokens=None):
     return llm_chat(
         model=model,
         messages=messages,
@@ -120,7 +109,7 @@ def _run_chat(*, model, messages, on_token=None, temperature=None, max_tokens=No
             "message": {"content": display_emitted},
             "raw_content": raw_full,
         }
-    res = ollama_chat(
+    res = interview_chat(
         model=model,
         messages=messages,
         temperature=temperature,
@@ -404,7 +393,7 @@ Style:
 
     try:
         response = _run_chat(
-            model="llama3",
+            model=None,
             messages=messages,
             on_token=on_token,
             temperature=TEMP_REPLY,
@@ -507,8 +496,8 @@ Important:
         return "wait"
 
     try:
-        response = ollama_chat(
-            model="llama3",
+        response = interview_chat(
+            model=None,
             messages=[{"role": "system", "content": prompt}],
             temperature=TEMP_EVAL,
         )
@@ -577,8 +566,8 @@ Your one-word label:
 """.strip()
 
     try:
-        response = ollama_chat(
-            model="llama3",
+        response = interview_chat(
+            model=None,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -646,7 +635,7 @@ Rules:
             """
     try:
         response = _run_chat(
-            model="llama3",
+            model=None,
             messages=[{"role": "system", "content": prompt}],
             on_token=on_token,
             temperature=TEMP_QUESTION,
@@ -703,8 +692,8 @@ Your one-word label:
 """.strip()
 
     try:
-        response = ollama_chat(
-            model="llama3",
+        response = interview_chat(
+            model=None,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -767,7 +756,7 @@ Only the question.
 
     try:
         response = _run_chat(
-            model="llama3",
+            model=None,
             messages=messages,
             on_token=on_token,
             temperature=TEMP_QUESTION,
@@ -813,8 +802,8 @@ Your one-word label:
 """.strip()
 
     try:
-        res = ollama_chat(
-            model="llama3",
+        res = interview_chat(
+            model=None,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -941,7 +930,7 @@ Reply in exactly this format, plain spoken English, no greeting, numbering or qu
     """
     try:
         res = _run_chat(
-            model="llama3",
+            model=None,
             messages=[{"role": "system", "content": prompt}],
             temperature=0.8 if strict else 0.7,
         )
@@ -1104,7 +1093,7 @@ Reply in exactly this format, plain spoken English, no greeting or numbering:
     """
     try:
         res = _run_chat(
-            model="llama3",
+            model=None,
             messages=[{"role": "system", "content": prompt}],
             temperature=0.7,
         )
@@ -1178,7 +1167,7 @@ REPLY rules (spoken, 1-3 short sentences, as the interviewer):
     """
     try:
         res = _run_chat(
-            model="llama3",
+            model=None,
             messages=[{"role": "system", "content": prompt}],
             temperature=0.3,
             max_tokens=220,
@@ -1222,7 +1211,7 @@ Rules:
     """
     try:
         res = _run_chat(
-            model="llama3",
+            model=None,
             messages=[{"role": "system", "content": prompt}],
             temperature=TEMP_QUESTION,
         )
@@ -1265,7 +1254,7 @@ Rules:
     """
     try:
         res = _run_chat(
-            model="llama3",
+            model=None,
             messages=[{"role": "system", "content": prompt}],
             on_token=on_token,
             temperature=TEMP_QUESTION,
@@ -1308,8 +1297,8 @@ Your one-word label:
 """.strip()
 
     try:
-        result = ollama_chat(
-            model="llama3",
+        result = interview_chat(
+            model=None,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -1343,7 +1332,7 @@ Rules:
     """
     try:
         result = _run_chat(
-            model="llama3",
+            model=None,
             messages=[{"role": "system", "content": prompt}],
             on_token=on_token,
             temperature=TEMP_QUESTION,
@@ -1371,7 +1360,7 @@ def generate_model_answer(question, on_token=None):
         """
     try:
         result = _run_chat(
-            model="llama3",
+            model=None,
             messages=[{"role": "system", "content": prompt}],
             on_token=on_token,
             temperature=TEMP_REPLY,
@@ -1544,8 +1533,8 @@ Keep the conversation candidate- and role-focused. Do not open a personal revers
     }
 
     try:
-        result = ollama_chat(
-            model="llama3",
+        result = interview_chat(
+            model=None,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -1739,7 +1728,7 @@ def _build_incomplete_evaluation(reason: str) -> dict:
     }
 
 
-def analyze_individual_responses(evaluation_log, model="llama3"):
+def analyze_individual_responses(evaluation_log, model=None):
     log("analyze_individual_responses")
     analyzed = []
 
@@ -1781,7 +1770,7 @@ def analyze_individual_responses(evaluation_log, model="llama3"):
         response_text = ""
         for attempt in range(1, _EVAL_MAX_RETRIES + 1):
             try:
-                result = ollama_chat(
+                result = interview_chat(
                     model=model,
                     messages=[{"role": "system", "content": prompt}],
                     temperature=TEMP_STRUCTURED,
@@ -1827,7 +1816,7 @@ def analyze_individual_responses(evaluation_log, model="llama3"):
     return analyzed
 
 
-def generate_final_summary_review(job_title, conversation_history, analyzed_log, model="llama3"):
+def generate_final_summary_review(job_title, conversation_history, analyzed_log, model=None):
     log("generate_final_summary_review")
 
     scored_log = [item for item in (analyzed_log or []) if _response_has_scores(item)]
@@ -2031,7 +2020,7 @@ def generate_final_summary_review(job_title, conversation_history, analyzed_log,
     last_error = None
     for attempt in range(1, _EVAL_MAX_RETRIES + 1):
         try:
-            result = ollama_chat(
+            result = interview_chat(
                 model=model,
                 messages=[{"role": "system", "content": prompt}],
                 temperature=TEMP_STRUCTURED,

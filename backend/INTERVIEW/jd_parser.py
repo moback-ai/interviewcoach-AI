@@ -10,10 +10,11 @@ from html import unescape as html_unescape
 
 from common.llm.bedrock import is_fatal_llm_error
 from INTERVIEW.Resumeparser import extract_text_from_resume
-from INTERVIEW.generation_utils import resolve_ollama_model_name, try_ollama_chat
+from common.llm.settings import resolve_model
+from INTERVIEW.generation_utils import try_llm_chat
 
 
-def parse_job_description_file(file_path, model="llama3"):
+def parse_job_description_file(file_path, model=None):
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"File not found: {file_path}")
 
@@ -77,7 +78,7 @@ def parse_job_description_file(file_path, model="llama3"):
         """
 
         try:
-            response = try_ollama_chat(prompt.strip(), model=model)
+            response = try_llm_chat(prompt.strip(), model=model)
             raw = response["message"]["content"]
 
             try:
@@ -176,7 +177,7 @@ def _parse_llm_job_extraction_response(raw: str):
 
 
 def _llm_extract_job_from_page_content(page_plain_text: str, page_url: str, model: str) -> dict:
-    """Use Ollama to extract job_title and job_description from page text."""
+    """Use the LLM to extract job_title and job_description from page text."""
     prompt = f"""You extract structured data from noisy web page text (often from a job board).
 
 Source URL (context only): {page_url}
@@ -202,7 +203,7 @@ JSON:"""
     last_error = None
     for attempt in range(_LLM_JOB_URL_RETRIES):
         try:
-            response = try_ollama_chat(prompt, model=model)
+            response = try_llm_chat(prompt, model=model)
             raw = response["message"]["content"]
             parsed = _parse_llm_job_extraction_response(raw)
             if not isinstance(parsed, dict):
@@ -227,7 +228,7 @@ JSON:"""
     raise RuntimeError(f"LLM job extraction failed after {_LLM_JOB_URL_RETRIES} attempts: {last_error}")
 
 
-def extract_job_from_url(url: str, model: str = "llama3"):
+def extract_job_from_url(url: str, model: str | None = None):
     """
     Fetch a public job posting URL and extract job_title and job_description.
     """
@@ -239,7 +240,7 @@ def extract_job_from_url(url: str, model: str = "llama3"):
     if parsed_input.scheme not in ("http", "https") or not parsed_input.netloc:
         raise ValueError("Please provide a valid http(s) job URL")
 
-    resolved_model = resolve_ollama_model_name(model)
+    resolved_model = resolve_model(model)
 
     def _try_fetch_html(target_url, headers, timeout_seconds, label):
         resp = requests.get(target_url, headers=headers, timeout=timeout_seconds, allow_redirects=True)
@@ -370,15 +371,14 @@ def _parse_technical_flag(raw: str):
     return None
 
 
-def classify_if_technical_role(job_title, job_description, model="llama3"):
+def classify_if_technical_role(job_title, job_description, model=None):
     """
     Returns True if the job description implies that
     technical/coding questions can be asked.
     Returns False otherwise.
     """
-    from INTERVIEW.generation_utils import resolve_classifier_model_name
 
-    model = resolve_classifier_model_name(model)
+    model = resolve_model(model, gate=True)
     title = (job_title or "").strip()
     description = (job_description or "").strip()
     # Keep prompt small so the model reliably returns a short JSON object.
@@ -426,7 +426,7 @@ Rules:
         return flag
 
     try:
-        response = try_ollama_chat(prompt.strip(), model=model)
+        response = try_llm_chat(prompt.strip(), model=model)
         raw = ((response or {}).get("message") or {}).get("content") or ""
     except Exception as llm_error:
         print(f"[WARN] LLM technical classification call failed, using keyword fallback: {llm_error}")

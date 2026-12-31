@@ -19,8 +19,7 @@ class ProdHealthTests(unittest.TestCase):
             "DB_USER": "u",
             "DB_PASSWORD": "p",
             "STORAGE_PATH": "/tmp/ic-test-storage",
-            "LLM_PROVIDER": "bedrock",
-            "BEDROCK_CHAT_MODEL": "apac.amazon.nova-lite-v1:0",
+            "BEDROCK_MODEL": "apac.amazon.nova-lite-v1:0",
             "DOMAIN": "https://www.ugaanlabs.ai",
             "API_FAILURES_LOG_FILE": "/tmp/ic-test-api-failures.log",
         }
@@ -32,7 +31,7 @@ class ProdHealthTests(unittest.TestCase):
     @patch("common.health._db_ready", return_value=(True, ""))
     @patch("common.speech.factory.get_stt_diagnostics")
     @patch("common.llm.factory.get_llm_diagnostics")
-    def test_health_bedrock_omits_ollama_block(self, mock_llm, mock_stt, *_mocks):
+    def test_health_bedrock_only_has_no_gate_block(self, mock_llm, mock_stt, *_mocks):
         mock_llm.return_value = {
             "ready": True,
             "reachable": True,
@@ -56,7 +55,7 @@ class ProdHealthTests(unittest.TestCase):
         self.assertEqual(payload["status"], "healthy")
         self.assertTrue(payload["ready"])
         self.assertEqual(payload["services"]["llm"]["provider"], "bedrock")
-        self.assertNotIn("ollama", payload["services"])
+        self.assertNotIn("llm_gate", payload["services"])
         self.assertNotIn("local_whisper", payload["services"].get("stt", {}))
 
     @patch("common.health._redis_ready", return_value=(True, ""))

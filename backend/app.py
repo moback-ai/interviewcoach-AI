@@ -29,17 +29,12 @@ import requests as http_requests
 # ── Environment ───────────────────────────────────────────────────────────────
 from common.runtime_config import load_runtime_config, optional_env, require_env, config_source
 from common.lazy_deps import get_cv2, get_numpy, get_soundfile, get_pydub, get_mediapipe, get_inference_device
-from common.ttl_cache import cached
 
 load_runtime_config()
 
 from common.secrets_schema import validate_secrets_config
 
 validate_secrets_config()
-
-_ollama_host = (optional_env("OLLAMA_HOST", "") or "").strip()
-if _ollama_host:
-    os.environ["OLLAMA_HOST"] = _ollama_host.rstrip("/")
 
 INTERVIEW_PATH = os.path.join(os.path.dirname(__file__), "INTERVIEW")
 if INTERVIEW_PATH not in sys.path:
@@ -108,7 +103,7 @@ from common.interview_timer import (
 from common.interview_capacity import interview_turn_slot, InterviewCapacityError
 from common.transcribe_remote import transcribe_via_remote_service
 from common.speech.factory import transcribe_audio_file as stt_transcribe_file, get_stt_diagnostics
-from common.llm.factory import get_llm_diagnostics, provider_name as llm_provider_name
+from common.llm.factory import provider_name as llm_provider_name
 from common.payment_handlers import (
     checkout_status_handler,
     create_checkout_handler,
@@ -1456,99 +1451,31 @@ def classify_job_description_is_technical(job_title, job_description):
     return _classify(job_title, job_description)
 
 
-def get_ollama_model_name():
-    return (optional_env("OLLAMA_MODEL", "llama3") or "llama3").strip()
+def get_main_model_name():
+    """Model for question generation, interview turns and other main work."""
+    from common.llm.settings import resolve_model
+
+    return resolve_model()
 
 
 def get_classifier_model_name():
-    """Small/cheap model for document-type and technical-role classification."""
-    from INTERVIEW.generation_utils import resolve_classifier_model_name
+    """Small/cheap model for yes/no gates (document type, technical role)."""
+    from common.llm.settings import resolve_model
 
-    return resolve_classifier_model_name()
-
-
-def _normalize_model_aliases(name: str):
-    normalized = (name or "").strip().lower()
-    if not normalized:
-        return set()
-    base = normalized.split(":", 1)[0]
-    return {normalized, base}
-
-
-def _fetch_ollama_diagnostics(timeout_seconds=2):
-    health_url = optional_env("OLLAMA_HEALTH_URL", "http://127.0.0.1:11434/api/tags")
-    configured_model = get_ollama_model_name()
-    diagnostics = {
-        "health_url": health_url,
-        "model": configured_model,
-        "reachable": False,
-        "status_code": None,
-        "model_available": False,
-        "ready": False,
-        "available_models": [],
-        "error": "",
-    }
-
-    try:
-        response = http_requests.get(health_url, timeout=timeout_seconds)
-        diagnostics["status_code"] = response.status_code
-        diagnostics["reachable"] = response.ok
-        if not response.ok:
-            diagnostics["error"] = f"Health endpoint returned HTTP {response.status_code}"
-            return diagnostics
-
-        payload = response.json() if response.content else {}
-        models = payload.get("models") if isinstance(payload, dict) else []
-        names = []
-        if isinstance(models, list):
-            for item in models:
-                if not isinstance(item, dict):
-                    continue
-                name = (item.get("name") or "").strip()
-                if name:
-                    names.append(name)
-        diagnostics["available_models"] = names
-
-        configured_aliases = _normalize_model_aliases(configured_model)
-        available_aliases = set()
-        for name in names:
-            available_aliases.update(_normalize_model_aliases(name))
-        diagnostics["model_available"] = bool(configured_aliases & available_aliases)
-        diagnostics["ready"] = diagnostics["reachable"] and diagnostics["model_available"]
-        if diagnostics["reachable"] and not diagnostics["model_available"]:
-            diagnostics["error"] = f"Configured model '{configured_model}' is not installed in Ollama."
-        return diagnostics
-    except Exception as exc:
-        diagnostics["error"] = str(exc)
-        return diagnostics
-
-
-def get_ollama_diagnostics(timeout_seconds=2):
-    ttl = max(5.0, float(optional_env("OLLAMA_DIAGNOSTICS_CACHE_SECONDS", "30")))
-
-    def _fetch():
-        if llm_provider_name() == "ollama":
-            return _fetch_ollama_diagnostics(timeout_seconds=timeout_seconds)
-        return get_llm_diagnostics()
-
-    return cached(
-        f"ollama_diag:{timeout_seconds}",
-        ttl,
-        _fetch,
-    )
+    return resolve_model(gate=True)
 
 
 def llm_info_light():
     """Provider/model for debug output without any network call.
 
-    get_ollama_diagnostics() sends a real chat request for non-Ollama providers, which adds an
-    LLM round trip in front of every generation, so generation paths use this instead.
+    get_llm_diagnostics() can send a real chat request, which adds an LLM round trip in
+    front of every generation, so generation paths use this instead.
     """
     try:
         provider = llm_provider_name()
     except Exception:
         provider = ""
-    return {"provider": provider, "model": get_ollama_model_name(), "checked": False}
+    return {"provider": provider, "model": get_main_model_name(), "checked": False}
 
 
 def _env_int(name, default):
@@ -1558,59 +1485,13 @@ def _env_int(name, default):
         return default
 
 
-QUESTION_GEN_OLLAMA_TIMEOUT_SECONDS = _env_int("QUESTION_GEN_OLLAMA_TIMEOUT_SECONDS", 90)
+QUESTION_GEN_TIMEOUT_SECONDS = _env_int("QUESTION_GEN_TIMEOUT_SECONDS", 90)
 GENERATE_ANSWERS_TIMEOUT_SECONDS = _env_int("GENERATE_ANSWERS_TIMEOUT_SECONDS", 300)
-JD_PARSE_OLLAMA_TIMEOUT_SECONDS = _env_int("JD_PARSE_OLLAMA_TIMEOUT_SECONDS", 25)
 INTERVIEW_RESPONSE_TIMEOUT_SECONDS = _env_int("INTERVIEW_RESPONSE_TIMEOUT_SECONDS", 45)
 
 
 def _env_truthy(name, default="false"):
     return (optional_env(name, default) or default).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _parse_job_description_with_ollama(extracted_text, temp_path):
-    """Parse JD via Ollama; fall back to heuristic extraction on failure."""
-    try:
-        llm_result = _run_callable_with_timeout(
-            lambda: _parse_job_description_file(temp_path, model=get_ollama_model_name()),
-            JD_PARSE_OLLAMA_TIMEOUT_SECONDS,
-            label="Job description parsing",
-        )
-        job_title = (llm_result.get("job_title") or "").strip()
-        job_description = (llm_result.get("job_description") or "").strip()
-        if not job_title or not job_description:
-            raise ValueError("Ollama returned empty job title or description")
-
-        is_technical = classify_job_description_is_technical(job_title, job_description)
-        try:
-            is_technical = _run_callable_with_timeout(
-                lambda: _classify_if_technical_role(
-                    job_title, job_description, model=get_classifier_model_name()
-                ),
-                10,
-                label="Technical role classification",
-            )
-        except Exception as classify_error:
-            print(f"[WARN] LLM technical classification failed, using heuristic fallback: {classify_error}")
-
-        return {
-            "job_title": job_title,
-            "job_description": job_description,
-            "is_technical": is_technical,
-            "parser": "ollama",
-        }
-    except Exception as llm_error:
-        print(f"[WARN] Ollama JD parse failed, using heuristic fallback: {llm_error}")
-        local_result = summarize_job_description_text(extracted_text)
-        job_title = (local_result.get("job_title") or "").strip()
-        job_description = (local_result.get("job_description") or "").strip()
-        is_technical = classify_job_description_is_technical(job_title, job_description)
-        return {
-            "job_title": job_title,
-            "job_description": job_description,
-            "is_technical": is_technical,
-            "parser": "local_fallback",
-        }
 
 
 def _run_callable_with_timeout(fn, timeout_seconds, label="operation"):
@@ -1619,12 +1500,6 @@ def _run_callable_with_timeout(fn, timeout_seconds, label="operation"):
         return future.result(timeout=timeout_seconds)
     except FuturesTimeoutError as exc:
         raise TimeoutError(f"{label} timed out after {timeout_seconds}s") from exc
-
-
-def _parse_job_description_file(path, model=None):
-    from INTERVIEW.jd_parser import parse_job_description_file
-
-    return parse_job_description_file(path, model=model)
 
 
 def _classify_if_technical_role(job_title, job_description, model=None):
@@ -1641,27 +1516,6 @@ def _question_generation_error_status(exc):
         return 503
     return 500
 
-
-def _ollama_diagnostic_snapshot():
-    diagnostics = get_ollama_diagnostics(timeout_seconds=3)
-    lines = [
-        f"ready={diagnostics.get('ready')}",
-        f"reachable={diagnostics.get('reachable')}",
-        f"status_code={diagnostics.get('status_code')}",
-        f"model={diagnostics.get('model')}",
-        f"model_available={diagnostics.get('model_available')}",
-        f"health_url={diagnostics.get('health_url')}",
-    ]
-    if diagnostics.get("available_models"):
-        lines.append("available_models=" + ", ".join(diagnostics["available_models"]))
-    if diagnostics.get("error"):
-        lines.append(f"error={diagnostics['error']}")
-    return {
-        "available": True,
-        "path": "ollama diagnostics",
-        "lines": lines,
-        "summary": diagnostics,
-    }
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  AUTH  (replaces the legacy hosted auth layer)
@@ -2634,7 +2488,7 @@ def extract_job_from_url_api():
         from INTERVIEW.jd_parser import extract_job_from_url
 
         try:
-            result = extract_job_from_url(url, model=get_ollama_model_name())
+            result = extract_job_from_url(url, model=get_main_model_name())
         except Exception as e:
             print(f"[ERROR] URL extraction failed: {e}")
             traceback.print_exc()
@@ -3022,13 +2876,13 @@ def _is_skills_placeholder_resume_url(url: str | None) -> bool:
     return "app.skills-based" in value or value.rstrip("/").endswith("skills-based/profile")
 
 
-def _pipeline_failure_response(result, ollama_diagnostics):
+def _pipeline_failure_response(result, llm_diagnostics):
     """Map pipeline soft-failures (dossier gate, etc.) to HTTP responses."""
     error_message = result.get("error") or "Pipeline returned no questions"
     code = (result.get("code") or "").strip()
     print(
         f"[ERROR] Question generation failed code={code or 'none'}: "
-        f"{error_message} | ollama={json.dumps(ollama_diagnostics)}"
+        f"{error_message} | llm={json.dumps(llm_diagnostics)}"
     )
     if code == "DOSSIER_BUILD_FAILED":
         status = 422
@@ -3040,8 +2894,8 @@ def _pipeline_failure_response(result, ollama_diagnostics):
         "success": False,
         "message": error_message,
         "debug": {
-            "generator": "ollama_failed",
-            "ollama": ollama_diagnostics,
+            "generator": "llm_failed",
+            "llm": llm_diagnostics,
         },
     }
     if code:
@@ -3179,7 +3033,7 @@ def generate_questions():
             print(f"[INFO] generate-questions excluding {len(exclude_questions)} prior question(s)")
 
         question_counts = data.get('question_counts', {'beginner': 2, 'medium': 2, 'hard': 2})
-        ollama_diagnostics = llm_info_light()
+        llm_diagnostics = llm_info_light()
         pipeline_kwargs = {
             "resume_path": None,
             "job_title": job_title,
@@ -3251,27 +3105,27 @@ def generate_questions():
             try:
                 result = _run_callable_with_timeout(
                     lambda: run_pipeline_from_api(**pipeline_kwargs),
-                    QUESTION_GEN_OLLAMA_TIMEOUT_SECONDS,
+                    QUESTION_GEN_TIMEOUT_SECONDS,
                     label="Question generation pipeline",
                 )
             except Exception as pipeline_error:
                 print(
-                    "[ERROR] Ollama question generation failed: "
-                    f"{pipeline_error} | ollama={json.dumps(ollama_diagnostics)}"
+                    "[ERROR] LLM question generation failed: "
+                    f"{pipeline_error} | llm={json.dumps(llm_diagnostics)}"
                 )
                 status = _question_generation_error_status(pipeline_error)
                 return jsonify({
                     "success": False,
                     "message": str(pipeline_error),
                     "debug": {
-                        "generator": "ollama_failed",
-                        "ollama": ollama_diagnostics,
+                        "generator": "llm_failed",
+                        "llm": llm_diagnostics,
                     },
                 }), status
             if not result.get("success") or not result.get("questions"):
-                return _pipeline_failure_response(result, ollama_diagnostics)
-            result.setdefault("generator", "ollama_pipeline")
-            result["ollama_diagnostics"] = ollama_diagnostics
+                return _pipeline_failure_response(result, llm_diagnostics)
+            result.setdefault("generator", "llm_pipeline")
+            result["llm_diagnostics"] = llm_diagnostics
             return jsonify({"success": True, "data": {
                 "questions": result['questions'],
                 "questions_count": result['questions_count'],
@@ -3280,7 +3134,7 @@ def generate_questions():
                 "generator": result.get("generator", "unknown"),
                 "answer_generation": result.get("answer_generation", {}),
                 "token_usage": result.get("token_usage", {}),
-                "ollama": result.get("ollama_diagnostics", ollama_diagnostics),
+                "llm": result.get("llm_diagnostics", llm_diagnostics),
             }})
         finally:
             if temp_resume and os.path.exists(temp_resume):
@@ -3435,7 +3289,7 @@ def generate_answers_for_question_set():
                 resume_text,
                 job_title,
                 (jd_row.get("description") or "").strip(),
-                model=get_ollama_model_name(),
+                model=get_main_model_name(),
             )
             if (dossier or {}).get("source") == "llm_failed":
                 return jsonify({
@@ -3495,13 +3349,13 @@ def generate_answers_for_question_set():
                     f"(total_saved={len(persisted_ids)})"
                 )
 
-        ollama_diagnostics = llm_info_light()
+        llm_diagnostics = llm_info_light()
         try:
             result = _run_callable_with_timeout(
                 lambda: run_generate_answers_for_question_set(
                     dossier=dossier,
                     question_rows=rows_to_generate,
-                    model=get_ollama_model_name(),
+                    model=get_main_model_name(),
                     job_title=job_title,
                     dossier_cache=dossier_cache,
                     on_answers=persist_answers_incrementally,
@@ -3512,7 +3366,7 @@ def generate_answers_for_question_set():
         except Exception as pipeline_error:
             print(
                 "[ERROR] Sample answer generation failed: "
-                f"{pipeline_error} | ollama={json.dumps(ollama_diagnostics)}"
+                f"{pipeline_error} | llm={json.dumps(llm_diagnostics)}"
             )
             serialized = _load_serialized_question_set(resume_id, jd_id, question_set)
             still_missing = rows_needing_answers(serialized)
@@ -3529,7 +3383,7 @@ def generate_answers_for_question_set():
                     "missing_count": len(still_missing),
                     "missing_ids": [q.get("id") for q in still_missing],
                 },
-                "debug": {"ollama": ollama_diagnostics, "dossier_cache": dossier_cache},
+                "debug": {"llm": llm_diagnostics, "dossier_cache": dossier_cache},
             }), status
 
         generated = result.get("questions") or []
@@ -3559,7 +3413,7 @@ def generate_answers_for_question_set():
                 },
                 "debug": {
                     "answer_generation": result.get("answer_generation", {}),
-                    "ollama": ollama_diagnostics,
+                    "llm": llm_diagnostics,
                     "dossier_cache": dossier_cache,
                 },
             }), 500
@@ -3576,7 +3430,7 @@ def generate_answers_for_question_set():
             },
             "debug": {
                 "answer_generation": result.get("answer_generation", {}),
-                "ollama": ollama_diagnostics,
+                "llm": llm_diagnostics,
                 "dossier_cache": dossier_cache,
             },
         }
@@ -4324,7 +4178,7 @@ def support_bot():
     try:
         from Support_manager_enhanced import SupportBotManager
         bot = SupportBotManager(
-            model=get_ollama_model_name(),
+            model=get_main_model_name(),
             faq_path=os.path.join(SUPPORT_BOT_PATH, "support_bot.md")
         )
         auth = request.headers.get('Authorization')
@@ -4362,12 +4216,12 @@ def analyze_performance_trends():
     try:
         if 'feedbacks' in data and isinstance(data['feedbacks'], list):
             result = analyze_performance_from_feedbacks(
-                data['feedbacks'], data.get('model', get_ollama_model_name())
+                data['feedbacks'], data.get('model', get_main_model_name())
             )
         else:
             auth_token = request.headers.get('Authorization', '').split(' ')[-1]
             result = analyze_user_performance(
-                auth_token, data.get('model', get_ollama_model_name()), data.get('limit', 100)
+                auth_token, data.get('model', get_main_model_name()), data.get('limit', 100)
             )
         if not result.get('success'):
             return jsonify({"success": False, "message": result.get('error', 'Analysis failed')}), 400

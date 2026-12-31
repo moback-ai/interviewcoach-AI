@@ -29,7 +29,7 @@ def test_classify_resume_llm_false(monkeypatch):
         return {"message": {"content": '{"is_resume": false}'}}
 
     monkeypatch.setattr(
-        "INTERVIEW.generation_utils.try_ollama_chat",
+        "INTERVIEW.generation_utils.try_llm_chat",
         fake_llm,
     )
     text = (
@@ -48,7 +48,7 @@ def test_classify_resume_llm_true(monkeypatch):
         return {"message": {"content": '{"is_resume": true}'}}
 
     monkeypatch.setattr(
-        "INTERVIEW.generation_utils.try_ollama_chat",
+        "INTERVIEW.generation_utils.try_llm_chat",
         fake_llm,
     )
     text = (
@@ -66,7 +66,7 @@ def test_classify_jd_llm_false(monkeypatch):
         return {"message": {"content": '{"is_job_description": false}'}}
 
     monkeypatch.setattr(
-        "INTERVIEW.generation_utils.try_ollama_chat",
+        "INTERVIEW.generation_utils.try_llm_chat",
         fake_llm,
     )
     ok, msg = classify_is_job_description(
@@ -85,7 +85,7 @@ def test_classify_jd_rejects_resume_without_llm(monkeypatch):
         raise AssertionError("LLM should not be called for clear resume-in-JD cases")
 
     monkeypatch.setattr(
-        "INTERVIEW.generation_utils.try_ollama_chat",
+        "INTERVIEW.generation_utils.try_llm_chat",
         fail_if_called,
     )
     resume_text = (

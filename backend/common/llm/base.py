@@ -14,7 +14,7 @@ class LLMProvider(Protocol):
         max_tokens: int | None = None,
         temperature: float | None = None,
     ) -> dict[str, Any]:
-        """Return Ollama-compatible shape: {"message": {"content": "..."}}."""
+        """Return {"message": {"content": "..."}, "usage": {...}, "provider": ..., "model": ...}."""
 
     def chat_stream(
         self,

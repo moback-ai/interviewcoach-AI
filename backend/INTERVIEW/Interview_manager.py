@@ -42,13 +42,13 @@ MAX_INTERJECTIONS = 3
 
 class InterviewManager:
     @classmethod
-    def from_config(cls, config, model="llama3"):
+    def from_config(cls, config, model=None):
         """Build manager without writing a temp JSON file (faster per /generate-response)."""
         instance = cls.__new__(cls)
         instance._init_new_session(model, config)
         return instance
 
-    def __init__(self, model="llama3", config_path="interview_config.json"):
+    def __init__(self, model=None, config_path="interview_config.json"):
         with open(config_path, "r") as f:
             config = json.load(f)
         self._init_new_session(model, config)

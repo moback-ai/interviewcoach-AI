@@ -10,8 +10,8 @@ if [[ ! -x "$PYTHON" ]]; then
   PYTHON="python3"
 fi
 
-export LLM_PROVIDER=bedrock
-export BEDROCK_CHAT_MODEL=apac.amazon.nova-lite-v1:0
+export BEDROCK_MODEL=apac.amazon.nova-lite-v1:0
+export BEDROCK_REGION=ap-south-1
 export STT_PRIMARY=openrouter
 export STT_FALLBACK=amazon
 export JWT_SECRET=local-test-secret-minimum-sixty-four-characters-long-for-jwt
