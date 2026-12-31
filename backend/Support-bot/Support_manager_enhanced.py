@@ -13,7 +13,7 @@ BACKEND_API_BASE = optional_env("BACKEND_API_BASE", "http://127.0.0.1:5000")
 class SupportBotManager:
     _faq_sections_cache = None
 
-    def __init__(self, model="llama3", faq_path="support_bot.md", backend_api_base=None):
+    def __init__(self, model=None, faq_path="support_bot.md", backend_api_base=None):
         self.model = model
         self.session_id = str(uuid.uuid4())
         self.conversation_history = []

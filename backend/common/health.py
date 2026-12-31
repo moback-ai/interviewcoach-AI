@@ -5,7 +5,11 @@ import os
 from datetime import datetime
 from typing import Any
 
-from common.llm.factory import get_llm_diagnostics, provider_name as llm_provider_name
+from common.llm.factory import (
+    get_llm_diagnostics,
+    get_llm_gate_diagnostics,
+    provider_name as llm_provider_name,
+)
 from common.redis_client import get_redis_client, redis_enabled
 from common.runtime_config import config_source, optional_env
 from common.speech.factory import get_stt_diagnostics
@@ -81,6 +85,12 @@ def readiness_status() -> tuple[bool, dict[str, Any]]:
     if not llm_ok:
         failures.append("llm")
 
+    # Yes/no gates run on Bedrock when main work runs on OpenRouter. Reported for
+    # visibility only: gates fall back to heuristics, so they never fail readiness.
+    gate_diag = get_llm_gate_diagnostics()
+    if gate_diag is not None:
+        checks["llm_gate"] = gate_diag
+
     stt_ok, stt_diag = _stt_ready()
     checks["stt"] = stt_diag
     if not stt_ok:
@@ -91,7 +101,7 @@ def readiness_status() -> tuple[bool, dict[str, Any]]:
 
 def _llm_status_block() -> dict[str, Any]:
     llm_diagnostics = get_llm_diagnostics()
-    provider = llm_provider_name()
+    provider = llm_diagnostics.get("provider") or llm_provider_name()
     return {
         "provider": provider,
         "ready": llm_diagnostics.get("ready", False),
@@ -108,13 +118,18 @@ def full_health_payload() -> dict[str, Any]:
     ready, readiness = readiness_status()
     llm_status = _llm_status_block()
     stt_diagnostics = get_stt_diagnostics()
-    provider = llm_provider_name()
     services: dict[str, Any] = {
         "llm": llm_status,
         "stt": stt_diagnostics,
     }
-    if provider == "ollama":
-        services["ollama"] = dict(llm_status)
+    gate_diag = readiness["checks"].get("llm_gate")
+    if gate_diag is not None:
+        services["llm_gate"] = {
+            "provider": gate_diag.get("provider"),
+            "ready": gate_diag.get("ready", False),
+            "model": gate_diag.get("model"),
+            "error": gate_diag.get("error", ""),
+        }
     return {
         "status": "healthy" if ready else "degraded",
         "ready": ready,

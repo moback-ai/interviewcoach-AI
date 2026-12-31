@@ -11,7 +11,7 @@ from INTERVIEW import question_dedup as qd
 from INTERVIEW.generation_utils import (
     _parse_llm_json_object,
     extract_json_array,
-    try_ollama_chat,
+    try_llm_chat,
 )
 
 DIRECT_QUESTION_MAX_TOKENS = 4096
@@ -369,7 +369,7 @@ def _top_up(draft, counts, job_title, resume_text, job_description, exclude, mod
 
 
 def _call(prompt, model, temperature, label, effort=None):
-    response = try_ollama_chat(
+    response = try_llm_chat(
         prompt.strip(),
         model=model,
         max_tokens=DIRECT_QUESTION_MAX_TOKENS,
@@ -396,7 +396,7 @@ def generate_direct_questions(
     beginner_count=2,
     medium_count=2,
     hard_count=2,
-    model="llama3",
+    model=None,
     exclude_questions=None,
     review=None,
     mix=None,

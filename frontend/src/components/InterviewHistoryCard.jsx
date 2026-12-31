@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { FiClock, FiCheckCircle, FiXCircle, FiPlay, FiRefreshCw, FiList } from 'react-icons/fi';
 import NoticeModal from './common/NoticeModal';
 import { fetchInterviewQuota, scheduleInterview } from '../utils/scheduleInterview';
+import { formatAbsoluteDateTime, formatRelativeTime } from '../utils/dateFormat';
+import { isResumableInterviewStatus } from '../utils/interviewStatus';
 
 const InterviewHistoryCard = ({ questionSet, pairing, isRegenerating, isAnyRegenerating = false }) => {
   const [loading, setLoading] = useState(false);
@@ -87,11 +89,8 @@ const InterviewHistoryCard = ({ questionSet, pairing, isRegenerating, isAnyRegen
     }
   };
 
-  const isResumableStatus = (status) =>
-    status === 'STARTED' || status === 'ACTIVE' || status === 'in_progress';
-
-  const activeInterview = questionSet.interviews.find((interview) =>
-    isResumableStatus(interview.status)
+  const activeInterview = (questionSet.interviews || []).find((interview) =>
+    isResumableInterviewStatus(interview.status)
   );
 
   const handleRetakeClick = () => {
@@ -221,8 +220,18 @@ const InterviewHistoryCard = ({ questionSet, pairing, isRegenerating, isAnyRegen
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h4 className="text-sm sm:text-base font-semibold text-[var(--color-text-primary)]">
+                <h4 className="text-sm sm:text-base font-semibold text-[var(--color-text-primary)] inline-flex items-center gap-1.5">
                   Question Set {questionSet.questionSetNumber}
+                  {activeInterview ? (
+                    <span
+                      className="relative inline-flex h-2 w-2 shrink-0"
+                      title="Resume unfinished attempt"
+                      aria-label="Interview in progress — resume unfinished attempt"
+                    >
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-60" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
+                    </span>
+                  ) : null}
                 </h4>
                 <span
                   className="inline-flex items-center gap-1 rounded-full border border-[color-mix(in_srgb,var(--color-primary)_28%,var(--color-border))] bg-[color-mix(in_srgb,var(--color-primary)_10%,var(--color-card))] px-2 py-0.5 text-[10px] sm:text-xs font-semibold text-[var(--color-primary)]"
@@ -231,10 +240,36 @@ const InterviewHistoryCard = ({ questionSet, pairing, isRegenerating, isAnyRegen
                   <FiList size={11} className="opacity-80" />
                   {questionCount} question{questionCount !== 1 ? 's' : ''}
                 </span>
+                {activeInterview ? (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-amber-500/10 px-2 py-0.5 text-[10px] sm:text-xs font-semibold text-amber-700 dark:text-amber-300"
+                    title="Resume unfinished attempt"
+                  >
+                    In progress
+                  </span>
+                ) : null}
               </div>
               <p className="text-xs sm:text-sm text-[var(--color-text-secondary)] mt-0.5">
                 {questionSet.total_attempts} attempt{questionSet.total_attempts !== 1 ? 's' : ''}
               </p>
+              {(questionSet.createdAt || questionSet.lastPracticedAt) && (
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] sm:text-xs text-[var(--color-text-secondary)]">
+                  {questionSet.createdAt ? (
+                    <span
+                      className="inline-flex items-center gap-1"
+                      title={formatAbsoluteDateTime(questionSet.createdAt)}
+                    >
+                      <FiClock size={11} className="opacity-80" />
+                      Created {formatRelativeTime(questionSet.createdAt)}
+                    </span>
+                  ) : null}
+                  {questionSet.lastPracticedAt ? (
+                    <span title={formatAbsoluteDateTime(questionSet.lastPracticedAt)}>
+                      Last practiced {formatRelativeTime(questionSet.lastPracticedAt)}
+                    </span>
+                  ) : null}
+                </div>
+              )}
             </div>
           </div>
 
@@ -316,7 +351,7 @@ const InterviewHistoryCard = ({ questionSet, pairing, isRegenerating, isAnyRegen
                     </span>
                   )}
                   {/* Resume Interview Button - in-progress interviews (STARTED / ACTIVE) */}
-                  {isResumableStatus(interview.status) && (
+                  {isResumableInterviewStatus(interview.status) && (
                     <button
                       onClick={() => window.location.href = `/interview?interview_id=${interview.id}`}
                       disabled={isDisabled}

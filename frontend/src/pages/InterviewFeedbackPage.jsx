@@ -83,7 +83,9 @@ const generateInterviewPDF = (feedbackData, transcriptData, getOverallRating, ge
       doc.setFont('helvetica', 'normal');
       doc.setTextColor(44, 62, 80);
       
-      doc.text(`Rating: ${getOverallRating()}/10 (${getRatingLabel()})`, margin, yPosition);
+      const ratingValue = getOverallRating();
+      const ratingText = ratingValue == null ? 'N/A' : `${ratingValue}/10`;
+      doc.text(`Rating: ${ratingText} (${getRatingLabel()})`, margin, yPosition);
       yPosition += 8;
       doc.text(`Duration: ${getInterviewDuration()}`, margin, yPosition);
       yPosition += 8;
@@ -332,16 +334,17 @@ function InterviewFeedbackPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- refetch when interview id changes
   }, [interviewId]);
 
+  const isEvaluationIncomplete = () => Boolean(feedbackData?.metrics?.evaluation_incomplete);
+
   const getOverallRating = () => {
+    if (isEvaluationIncomplete()) {
+      return null;
+    }
+
     const metrics = feedbackData?.metrics;
-    if (metrics) {
-      const metricRating = Number(
-        metrics.overall_rating ??
-        metrics.knowledge_depth ??
-        metrics.communication_clarity ??
-        metrics.reasoning_ability
-      );
-      if (!Number.isNaN(metricRating) && metricRating > 0) {
+    if (metrics && metrics.overall_rating != null && metrics.overall_rating !== '') {
+      const metricRating = Number(metrics.overall_rating);
+      if (!Number.isNaN(metricRating)) {
         return metricRating;
       }
     }
@@ -360,18 +363,28 @@ function InterviewFeedbackPage() {
         return parseFloat(endRatingMatch[1]);
       }
     }
-    
-    // Fallback to default rating if no rating found in summary
-    return 7.5; // Out of 10
+
+    // Never invent a mid/high score when rating is missing.
+    return null;
+  };
+
+  const formatOverallRating = () => {
+    const rating = getOverallRating();
+    return rating == null ? 'N/A' : `${rating}/10`;
   };
 
   const getRatingColor = (rating) => {
+    if (rating == null) return 'text-[var(--color-text-secondary)]';
     if (rating >= 8) return 'text-green-500';
     if (rating >= 6) return 'text-yellow-500';
     return 'text-red-500';
   };
 
   const getRatingLabel = () => {
+    if (isEvaluationIncomplete() || getOverallRating() == null) {
+      return 'Incomplete';
+    }
+
     // Extract the actual rating label from the summary text (between ** ** markers)
     if (feedbackData?.summary) {
       // Look for patterns like "**weak**", "**strong**", "**average**" in the summary
@@ -392,13 +405,15 @@ function InterviewFeedbackPage() {
   const getRatingIconColor = () => {
     // Get the rating label and return appropriate color for the tick mark
     const label = getRatingLabel().toLowerCase();
-    
+
+    if (label === 'incomplete') return 'text-[var(--color-text-secondary)]';
     if (label === 'strong') return 'text-green-500';
     if (label === 'average') return 'text-yellow-500';
     if (label === 'weak') return 'text-red-500';
     
     // Fallback to rating-based colors
     const rating = getOverallRating();
+    if (rating == null) return 'text-[var(--color-text-secondary)]';
     if (rating >= 8) return 'text-green-500';
     if (rating >= 6) return 'text-yellow-500';
     return 'text-red-500';
@@ -672,7 +687,7 @@ function InterviewFeedbackPage() {
                     <span 
                       className={`text-2xl font-bold ${getRatingColor(getOverallRating())}`}
                     >
-                      {getOverallRating()}/10
+                      {formatOverallRating()}
                     </span>
                   </div>
                 </div>

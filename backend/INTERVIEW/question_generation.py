@@ -10,16 +10,16 @@ from colorama import Fore, Style, init
 
 init(autoreset=True)
 
+from common.llm.settings import resolve_model
 from INTERVIEW.generation_utils import (
     ResumeParseError,
     _parse_llm_json_object,
     extract_json_array,
     read_questions_from_csv,
-    resolve_ollama_model_name,
     save_json_output,
     save_questions_to_csv,
     track_token_usage,
-    try_ollama_chat,
+    try_llm_chat,
 )
 from INTERVIEW.Resumeparser import (
     build_structured_data_from_skills,
@@ -708,7 +708,7 @@ def _call_dossier_llm(prompt, model, label="dossier"):
     for attempt in range(DOSSIER_LLM_MAX_RETRIES):
         attempts_used = attempt + 1
         try:
-            response = try_ollama_chat(
+            response = try_llm_chat(
                 prompt.strip(),
                 model=model,
                 max_tokens=DOSSIER_LLM_MAX_TOKENS,
@@ -751,7 +751,7 @@ def _call_dossier_llm(prompt, model, label="dossier"):
     return None, last_error, attempts_used
 
 
-def build_interview_dossier(structured_resume, job_title, job_description, model="llama3"):
+def build_interview_dossier(structured_resume, job_title, job_description, model=None):
     """
     Compact JD+resume dossier for question generation via ONE Bedrock/LLM call.
     Truncation only for tokens; quality fields come from the LLM, not heuristics.
@@ -854,7 +854,7 @@ def build_interview_dossier_from_text(
     resume_text,
     job_title,
     job_description,
-    model="llama3",
+    model=None,
     skills_list=None,
 ):
     """
@@ -1534,7 +1534,7 @@ def _generate_questions_with_retries(prompt, level, count, weight, model, max_re
     best = []
     for attempt in range(max_retries):
         try:
-            response = try_ollama_chat(prompt.strip(), model=model)
+            response = try_llm_chat(prompt.strip(), model=model)
             raw = response["message"]["content"]
             questions = _normalize_question_items(extract_json_array(raw), level, weight)
             if len(questions) >= count:
@@ -2077,7 +2077,7 @@ def _call_core_batch_llm(prompt, model, label="core_batch"):
     best_raw = None
     for attempt in range(QUESTION_GEN_MAX_RETRIES):
         try:
-            response = try_ollama_chat(
+            response = try_llm_chat(
                 prompt.strip(),
                 model=model,
                 max_tokens=QUESTION_BATCH_MAX_TOKENS,
@@ -2671,7 +2671,7 @@ def generate_behavioral_questions(
     beginner_count=0,
     medium_count=0,
     hard_count=0,
-    model="llama3",
+    model=None,
     exclude_questions=None,
 ):
     """Generate behavioral questions grounded in resume anchors / experience."""
@@ -2697,7 +2697,7 @@ def generate_concepts_questions(
     beginner_count=0,
     medium_count=0,
     hard_count=0,
-    model="llama3",
+    model=None,
     exclude_questions=None,
 ):
     """Generate concepts/fundamentals questions grounded in JD skill lists."""
@@ -2723,7 +2723,7 @@ def generate_situational_questions(
     beginner_count=0,
     medium_count=0,
     hard_count=0,
-    model="llama3",
+    model=None,
     exclude_questions=None,
 ):
     """Generate situational questions grounded in gaps / transferable bridges."""
@@ -2777,7 +2777,7 @@ def generate_core_questions(
     beginner_count=2,
     medium_count=2,
     hard_count=2,
-    model="llama3",
+    model=None,
     dossier=None,
     exclude_questions=None,
 ):
@@ -2946,7 +2946,7 @@ def generate_coding_questions(
     job_title,
     job_description,
     coding_count=0,
-    model="llama3",
+    model=None,
     dossier=None,
     exclude_questions=None,
     resume_text=None,
@@ -3123,7 +3123,7 @@ No markdown. JSON ONLY."""
     for attempt in range(QUESTION_GEN_MAX_RETRIES):
         try:
             from common.runtime_config import optional_env as _opt_env
-            response = try_ollama_chat(
+            response = try_llm_chat(
                 prompt.strip(),
                 model=model,
                 reasoning_effort=(_opt_env("QUESTION_CODING_REASONING", "") or "").strip().lower() or None,
@@ -3194,7 +3194,7 @@ def generate_split_questions(
     hard_count=2,
     resume_pct=50,
     jd_pct=50,
-    model="llama3",
+    model=None,
     dossier=None,
     exclude_questions=None,
 ):
@@ -3285,7 +3285,7 @@ def generate_blend_questions(
     hard_count=2,
     blend_pct_resume=50,
     blend_pct_jd=50,
-    model="llama3",
+    model=None,
     dossier=None,
     exclude_questions=None,
 ):
@@ -3325,7 +3325,7 @@ def generate_hybrid_questions(
     jd_pct=30,
     blend_pct_resume=50,
     blend_pct_jd=50,
-    model="llama3",
+    model=None,
     dossier=None,
     exclude_questions=None,
 ):
@@ -3463,7 +3463,7 @@ def run_pipeline_from_api(
     Sample answers are deferred to a later stage (even if include_answers=True).
     """
     
-    resolved_model = resolve_ollama_model_name()
+    resolved_model = resolve_model()
     import shutil
 
     # Earlier questions for this resume + JD from every set, so a new set cannot repeat any of them
@@ -3506,7 +3506,7 @@ def run_pipeline_from_api(
                 print(f"[INFO] Processing for: {job_title}")
                 print(f"[INFO] Question counts: {question_counts}")
                 print(f"[INFO] Include answers: {include_answers}")
-                print(f"[INFO] Ollama model: {resolved_model}")
+                print(f"[INFO] LLM model: {resolved_model}")
                 print(f"[INFO] Mode: {mode_label} | Split={split} ({resume_pct}%/{jd_pct}%) | Blend={blend}")
                 seed_exclude = _normalize_exclude_question_texts(exclude_questions)
                 if seed_exclude:
@@ -3690,8 +3690,8 @@ def run_pipeline_from_api(
                     "candidate": candidate_name,
                     "questions": questions,
                     "questions_count": len(questions),
-                    "generator": "ollama_pipeline",
-                    "ollama_model": resolved_model,
+                    "generator": "llm_pipeline",
+                    "llm_model": resolved_model,
                     "answer_generation": answer_generation,
                     "parsed_resume": structured_data,
                     "dossier": dossier,

@@ -138,7 +138,7 @@ PRIOR = ["Explain how connection pooling reduces database latency under load"]
 
 
 def _run(replies, **kw):
-    with patch.object(dqg, "try_ollama_chat", side_effect=replies) as chat:
+    with patch.object(dqg, "try_llm_chat", side_effect=replies) as chat:
         out = dqg.generate_direct_questions("resume", "Backend Dev", "jd", model="m", **COUNTS, **kw)
     return out, chat
 
@@ -212,7 +212,7 @@ def test_coding_asks_for_one_extra_and_drops_a_repeat(lexical_only):
     repeat = "Write a SQL query that returns the top 5 products by revenue for each tenant in a multi tenant orders table"
     fresh = "Write a Python function that merges overlapping time intervals and returns them sorted by start time"
     items = [{"question": repeat, "weight": 3}, {"question": fresh, "weight": 3}]
-    with patch.object(qg, "try_ollama_chat", return_value=_coding_reply(items)) as chat:
+    with patch.object(qg, "try_llm_chat", return_value=_coding_reply(items)) as chat:
         out = qg.generate_coding_questions(
             {}, "Backend Dev", "jd", 1, resume_text="resume text", prior_questions=[repeat]
         )
@@ -226,7 +226,7 @@ def test_coding_unchanged_without_earlier_questions():
     from INTERVIEW import question_generation as qg
 
     items = [{"question": "Write a function that reverses a linked list in place", "weight": 3}]
-    with patch.object(qg, "try_ollama_chat", return_value=_coding_reply(items)) as chat:
+    with patch.object(qg, "try_llm_chat", return_value=_coding_reply(items)) as chat:
         out = qg.generate_coding_questions({}, "Backend Dev", "jd", 1, resume_text="resume text")
     assert "EXACTLY 1 items" in chat.call_args.args[0]
     assert len(out) == 1
@@ -237,7 +237,7 @@ def test_coding_keeps_the_count_when_every_candidate_is_a_repeat(lexical_only):
 
     repeat = "Write a SQL query that returns the top 5 products by revenue for each tenant"
     items = [{"question": repeat, "weight": 3}, {"question": repeat + " today", "weight": 3}]
-    with patch.object(qg, "try_ollama_chat", return_value=_coding_reply(items)):
+    with patch.object(qg, "try_llm_chat", return_value=_coding_reply(items)):
         out = qg.generate_coding_questions(
             {}, "Backend Dev", "jd", 1, resume_text="resume text", prior_questions=[repeat]
         )

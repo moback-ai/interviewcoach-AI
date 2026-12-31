@@ -31,6 +31,7 @@ Infrastructure and AWS scripts are **not** in this repo — see [infra/README.md
 | [SECURITY_SCANNING.md](SECURITY_SCANNING.md) | Security CI on PRs |
 | [DEV_ACCESS.md](DEV_ACCESS.md) | CloudWatch log access (developers) |
 | [SECRETS_ONLY.md](SECRETS_ONLY.md) | How prod config loads (local dev vs Secrets Manager) |
+| [BUGS_REMAINING.md](BUGS_REMAINING.md) | Open QA bugs + deferred Bug 9 (504 generate) plan |
 
 ---
 

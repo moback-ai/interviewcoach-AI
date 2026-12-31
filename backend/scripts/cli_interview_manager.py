@@ -9,9 +9,7 @@ Usage (from repo root or backend/):
 
   cd backend
   set RUNTIME_CONFIG_ALLOW_ENV=true
-  set LLM_PROVIDER=ollama
-  set OLLAMA_MODEL=llama3
-  python scripts/cli_interview_manager.py
+  set OPENROUTER_MODEL=openai/gpt-5.6-terra   (or BEDROCK_MODEL=...)`n  python scripts/cli_interview_manager.py
 
 Commands during the interview:
   END_INTERVIEW   Force wrap-up evaluation (same as the app end button)
@@ -42,7 +40,8 @@ if str(INTERVIEW_DIR) not in sys.path:
 # Laptop config: allow backend/.env before importing interview modules.
 os.environ.setdefault("RUNTIME_CONFIG_ALLOW_ENV", "true")
 
-from common.runtime_config import load_runtime_config, optional_env  # noqa: E402
+from common.llm.settings import resolve_model  # noqa: E402
+from common.runtime_config import load_runtime_config  # noqa: E402
 from common.llm.factory import provider_name as llm_provider_name  # noqa: E402
 
 load_runtime_config()
@@ -103,7 +102,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 def _print_banner(model: str, config: dict[str, Any]) -> None:
     provider = llm_provider_name()
     print(f"\n{BOLD}Interview Manager CLI{RESET}")
-    print(f"{DIM}Provider: {provider} | Model: {model}{RESET}")
+    print(f"{DIM}Provider: {provider} | Model: {model or resolve_model()}{RESET}")
     print(f"{DIM}Role: {config.get('job_title', 'unknown')}{RESET}")
     print(f"{DIM}Core questions: {len(config.get('core_questions') or [])} | "
           f"Custom: {len(config.get('custom_questions') or [])}{RESET}")
@@ -277,8 +276,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default=optional_env("OLLAMA_MODEL", "llama3") or "llama3",
-        help="Model name passed into InterviewManager (default: OLLAMA_MODEL or llama3).",
+        default=None,
+        help="Model id passed into InterviewManager (default: main model from OPENROUTER_MODEL / BEDROCK_MODEL).",
     )
     parser.add_argument(
         "--stream",

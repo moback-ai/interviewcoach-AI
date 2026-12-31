@@ -10,8 +10,14 @@ const HeadTrackingAlert = ({
   readyForCalibration = false,
   calibrationMessage = '',
   calibrationState = 'idle',
-  showCalibrationSuccess = false
+  showCalibrationSuccess = false,
+  onDismissError = null,
 }) => {
+  // Never show HT chrome when the feature is off (fixes leftover error banners).
+  if (!headTrackingEnabled) {
+    return null;
+  }
+
   // Show error message if there's an error
   if (error) {
     return (
@@ -26,10 +32,22 @@ const HeadTrackingAlert = ({
             <svg className="w-4 h-4 sm:w-5 sm:h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L3.732 16.5c-.77.833.192 2.5 1.732 2.5z" />
             </svg>
-            <div className="flex flex-col min-w-0">
+            <div className="flex flex-col min-w-0 flex-1">
               <span className="font-semibold text-xs sm:text-sm">Head Tracking Error</span>
               <span className="text-xs opacity-90 truncate">{error}</span>
             </div>
+            {typeof onDismissError === 'function' ? (
+              <button
+                type="button"
+                onClick={onDismissError}
+                className="shrink-0 rounded-full p-1 hover:bg-white/20 transition"
+                aria-label="Dismiss head tracking error"
+              >
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            ) : null}
           </div>
         </motion.div>
       </AnimatePresence>

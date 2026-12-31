@@ -13,15 +13,14 @@ def _openrouter_config():
     runtime_config._CONFIG.update(
         {
             "OPENROUTER_API_KEY": "test-key",
-            "OPENROUTER_CHAT_MODEL": "gpt-5.6-terra",
-            "LLM_PROVIDER": "openrouter",
+            "OPENROUTER_MODEL": "openai/gpt-5.6-terra",
         }
     )
-    factory._PROVIDER = None
+    factory._PROVIDERS.clear()
     yield
     runtime_config._CONFIG.clear()
     runtime_config._CONFIG.update(original)
-    factory._PROVIDER = None
+    factory._PROVIDERS.clear()
 
 
 def _response(status=200, payload=None, text=""):
@@ -32,32 +31,30 @@ def _response(status=200, payload=None, text=""):
     return resp
 
 
-def test_factory_selects_openrouter():
-    assert factory.get_provider().name == "openrouter"
+def test_factory_routes_slash_model_to_openrouter():
+    assert factory.provider_for_model().name == "openrouter"
 
 
-def test_local_model_aliases_resolve_to_configured_model():
-    assert orp.resolve_chat_model("llama3") == "gpt-5.6-terra"
-    assert orp.resolve_chat_model("llama3.2:3b") == "gpt-5.6-terra"
-    assert orp.resolve_chat_model(None) == "gpt-5.6-terra"
+def test_default_model_resolves_to_configured_model():
+    assert orp.resolve_chat_model(None) == "openai/gpt-5.6-terra"
     assert orp.resolve_chat_model("openai/gpt-5") == "openai/gpt-5"
 
 
-def test_chat_returns_ollama_compatible_shape():
+def test_chat_returns_normalized_shape():
     payload = {
-        "model": "gpt-5.6-terra",
+        "model": "openai/gpt-5.6-terra",
         "choices": [{"message": {"content": " hi "}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 2},
     }
     with patch.object(orp.http_requests, "post", return_value=_response(payload=payload)) as post:
         out = orp.OpenRouterLLMProvider().chat(
-            model="llama3",
+            model=None,
             messages=[{"role": "user", "content": "x"}],
             max_tokens=100,
             temperature=0.3,
         )
     body = post.call_args.kwargs["json"]
-    assert body["model"] == "gpt-5.6-terra"
+    assert body["model"] == "openai/gpt-5.6-terra"
     assert body["max_tokens"] == 100
     assert body["temperature"] == 0.3
     assert out["message"]["content"] == "hi"

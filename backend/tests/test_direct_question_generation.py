@@ -23,7 +23,7 @@ COUNTS = dict(beginner_count=1, medium_count=1, hard_count=1)
 
 
 def _run(replies, **kw):
-    with patch.object(dqg, "try_ollama_chat", side_effect=replies) as chat:
+    with patch.object(dqg, "try_llm_chat", side_effect=replies) as chat:
         out = dqg.generate_direct_questions("resume", "BI Dev", "jd", model="m", **COUNTS, **kw)
     return out, chat
 

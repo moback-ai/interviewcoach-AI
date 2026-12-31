@@ -10,15 +10,11 @@ from common.document_validation import (
     validate_extracted_document_text,
 )
 
-RESUME_TYPE_REJECT_MESSAGE = (
-    "The uploaded file does not look like a resume or CV. "
-    "Please upload a document with your work experience, education, skills, or projects."
-)
+RESUME_TYPE_REJECT_MESSAGE = "This doesn’t look like a resume. Please upload the right file."
 
-JD_TYPE_REJECT_MESSAGE = (
-    "The job description does not look like a real job posting. "
-    "Please provide a role description with responsibilities, requirements, or qualifications."
-)
+JD_TYPE_REJECT_MESSAGE = "This doesn’t look like a job description. Please upload a JD or paste the posting."
+
+JD_RESUME_SWAP_MESSAGE = "This looks like a resume, not a job description. Please upload a JD instead."
 
 _MAX_EXCERPT = 3500
 
@@ -61,13 +57,13 @@ def _parse_bool_flag(raw: str, key: str):
 
 
 def _llm_bool_classify(prompt: str, key: str, model: str):
-    from INTERVIEW.generation_utils import try_ollama_chat
+    from INTERVIEW.generation_utils import try_llm_chat
 
     # The answer is a few tokens, but reasoning models spend hidden thinking tokens out of the same
     # budget; 80 left an empty reply, which then fell through to the strict keyword check and could
     # reject a genuine resume or JD. Leave room for the thinking.
     # temperature 0: the same document must get the same verdict every time.
-    response = try_ollama_chat(
+    response = try_llm_chat(
         prompt.strip(), model=model, max_retries=2, max_tokens=600, temperature=0.0
     )
     raw = ((response or {}).get("message") or {}).get("content") or ""
@@ -82,11 +78,14 @@ def _llm_bool_classify(prompt: str, key: str, model: str):
     return verdict, raw
 
 
-def classify_is_resume(resume_text: str, model: str = "llama3"):
+def classify_is_resume(resume_text: str, model: str | None = None):
     """
     Returns (is_resume, error_message).
     Runs basic text validation, then an LLM check with heuristic fallback.
     """
+    from common.llm.settings import resolve_model
+
+    model = resolve_model(model, gate=True)
     is_valid, msg = validate_extracted_document_text(
         resume_text,
         min_chars=100,
@@ -178,11 +177,23 @@ def _strict_resume_signals(text: str) -> bool:
     return section_hits >= 2 and identity_hits >= 1
 
 
-def classify_is_job_description(job_title: str, job_description: str, model: str = "llama3"):
+def _looks_like_resume_not_jd(text: str) -> bool:
+    """True when content is resume-shaped and lacks clear job-posting signals."""
+    return bool(
+        _is_likely_resume(text)
+        and _strict_resume_signals(text)
+        and not _strict_jd_signals(text)
+    )
+
+
+def classify_is_job_description(job_title: str, job_description: str, model: str | None = None):
     """
     Returns (is_jd, error_message).
     Runs basic text validation, then an LLM check with heuristic fallback.
     """
+    from common.llm.settings import resolve_model
+
+    model = resolve_model(model, gate=True)
     title = (job_title or "").strip()
     description = (job_description or "").strip()
     combined = f"{title}\n{description}".strip()
@@ -235,6 +246,10 @@ Reject (false) for ANY of these (including when a tester uploads random content)
 Be skeptical. Words like "developer" or "engineer" alone are NOT enough.
 Only return true for a genuine job posting / role description.
 """
+
+    # Cheap local guard: resume/CV pasted into the JD field (no LLM needed).
+    if _looks_like_resume_not_jd(combined):
+        return False, JD_RESUME_SWAP_MESSAGE
 
     try:
         parsed, raw = _llm_bool_classify(prompt, "is_job_description", model)
