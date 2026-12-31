@@ -55,6 +55,27 @@ def initialize_voice():
             print(f"[ERROR] Failed to load Piper voice model: {e}")
             raise RuntimeError(f"Voice model initialization failed: {e}")
 
+LEADING_SILENCE_SECONDS = float(optional_env("TTS_LEADING_SILENCE_SECONDS", "0.3") or 0.3)
+
+
+def _prepend_silence(path: str, seconds: float = None) -> None:
+    """Put a short silence before the speech so the player/audio device waking up cannot clip the
+    first word. Best effort: on any problem the original file is left as is."""
+    seconds = LEADING_SILENCE_SECONDS if seconds is None else seconds
+    if seconds <= 0:
+        return
+    try:
+        with wave.open(path, "rb") as src:
+            params = src.getparams()
+            frames = src.readframes(src.getnframes())
+        silence = bytes(int(params.framerate * seconds) * params.nchannels * params.sampwidth)
+        with wave.open(path, "wb") as dst:
+            dst.setparams(params)
+            dst.writeframes(silence + frames)
+    except Exception as e:
+        print(f"[WARN] Could not add leading silence to TTS audio: {e}")
+
+
 def synthesize_text_to_wav(text: str, output_path: str = None):
     """Synthesize text to WAV file and return the path"""
     if voice is None:
@@ -69,6 +90,7 @@ def synthesize_text_to_wav(text: str, output_path: str = None):
     try:
         with wave.open(output_path, "wb") as wav_file:
             voice.synthesize_wav(text, wav_file)
+        _prepend_silence(output_path)
         return output_path
     except Exception as e:
         print(f"[ERROR] Text synthesis failed: {e}")

@@ -1,22 +1,22 @@
 import { useEffect, useRef } from 'react';
 import { FETCH_CREDENTIALS, getAccessToken } from '../../lib/authClient';
-import { getApiBaseUrl } from '../../utils/apiConfig';
+import { getBackendOrigin } from '../../utils/apiConfig';
 
 const AVATAR_CANVAS_SIZE = 96;
 
-function buildMyAvatarUrl() {
-  const base = getApiBaseUrl().replace(/\/$/, '');
-  if (base.endsWith('/api')) {
-    return `${base}/functions/v1/me/avatar`;
-  }
-  return `${base}/me/avatar`;
+function buildMyAvatarUrl(cacheKey = 0) {
+  // Must match ProfilePage upload/delete: /functions/v1/me/avatar
+  // (not /api/functions/v1/... — that route does not exist).
+  const path = `${getBackendOrigin()}/functions/v1/me/avatar`;
+  return `${path}?t=${encodeURIComponent(String(cacheKey || 0))}`;
 }
 
-async function fetchMyAvatarBlob() {
+async function fetchMyAvatarBlob(cacheKey = 0) {
   const token = getAccessToken();
-  const response = await fetch(buildMyAvatarUrl(), {
+  const response = await fetch(buildMyAvatarUrl(cacheKey), {
     ...FETCH_CREDENTIALS,
     headers: token ? { Authorization: `Bearer ${token}` } : {},
+    cache: 'no-store',
   });
   if (!response.ok) {
     throw new Error(`Failed to load avatar (${response.status})`);
@@ -44,8 +44,14 @@ export default function ProfileAvatarCanvas({
   loadSavedAvatar = false,
   reloadKey = 0,
   className = '',
+  onError = null,
+  onLoad = null,
 }) {
   const canvasRef = useRef(null);
+  const onErrorRef = useRef(onError);
+  const onLoadRef = useRef(onLoad);
+  onErrorRef.current = onError;
+  onLoadRef.current = onLoad;
 
   useEffect(() => {
     let active = true;
@@ -74,6 +80,7 @@ export default function ProfileAvatarCanvas({
           drawBitmapOnCanvas(canvas, bitmap);
           bitmap.close();
           bitmap = null;
+          onLoadRef.current?.();
           return;
         }
 
@@ -81,7 +88,7 @@ export default function ProfileAvatarCanvas({
           return;
         }
 
-        const blob = await fetchMyAvatarBlob();
+        const blob = await fetchMyAvatarBlob(reloadKey);
         if (!active) {
           return;
         }
@@ -95,9 +102,13 @@ export default function ProfileAvatarCanvas({
         drawBitmapOnCanvas(canvas, bitmap);
         bitmap.close();
         bitmap = null;
+        onLoadRef.current?.();
       } catch {
         if (active && ctx) {
           ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+        if (active) {
+          onErrorRef.current?.();
         }
       }
     };

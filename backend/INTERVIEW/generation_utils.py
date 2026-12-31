@@ -54,10 +54,6 @@ def _usage_from_response(response, prompt_text: str = "") -> tuple[int, int, boo
         if inp is not None or out is not None:
             return int(inp or 0), int(out or 0), False
 
-    # Ollama sometimes puts counts at the top level
-    if response.get("prompt_eval_count") is not None or response.get("eval_count") is not None:
-        return int(response.get("prompt_eval_count") or 0), int(response.get("eval_count") or 0), False
-
     content = ((response.get("message") or {}).get("content") or "")
     return _estimate_tokens(prompt_text), _estimate_tokens(content), True
 
@@ -73,17 +69,19 @@ class TokenUsageTracker:
         self.estimated_calls = 0
         self.provider = ""
         self.model = ""
+        self._lock = threading.Lock()
 
     def record(self, response, prompt_text: str = ""):
         inp, out, estimated = _usage_from_response(response, prompt_text)
-        self.input_tokens += inp
-        self.output_tokens += out
-        self.calls += 1
-        if estimated:
-            self.estimated_calls += 1
-        if isinstance(response, dict):
-            self.provider = response.get("provider") or self.provider
-            self.model = response.get("model") or self.model
+        with self._lock:
+            self.input_tokens += inp
+            self.output_tokens += out
+            self.calls += 1
+            if estimated:
+                self.estimated_calls += 1
+            if isinstance(response, dict):
+                self.provider = response.get("provider") or self.provider
+                self.model = response.get("model") or self.model
 
     @property
     def total_tokens(self) -> int:
@@ -121,7 +119,7 @@ class TokenUsageTracker:
 
 @contextmanager
 def track_token_usage(label: str = "question_generation"):
-    """Context manager that records tokens for all try_ollama_chat calls inside."""
+    """Context manager that records tokens for all try_llm_chat calls inside."""
     previous = getattr(_token_tls, "tracker", None)
     tracker = TokenUsageTracker(label=label)
     _token_tls.tracker = tracker
@@ -129,21 +127,6 @@ def track_token_usage(label: str = "question_generation"):
         yield tracker
     finally:
         _token_tls.tracker = previous
-
-
-def resolve_ollama_model_name(model=None):
-    from common.runtime_config import optional_env as runtime_optional_env
-
-    configured_model = (
-        runtime_optional_env("OLLAMA_MODEL")
-        or runtime_optional_env("BEDROCK_CHAT_MODEL", "llama3.2:3b")
-    )
-
-    configured_model = (configured_model or "llama3.2:3b").strip()
-    requested_model = (model or "").strip()
-    if not requested_model or requested_model == "llama3":
-        return configured_model
-    return requested_model
 
 
 def clean_json_like_text(raw_text):
@@ -169,7 +152,7 @@ def _strip_markdown_json_fence(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def parse_ollama_resume_json_response(content: str):
+def parse_llm_json_response(content: str):
     """
     Parse model output into a dict. Returns None if content is not valid JSON
     (after fence strip and clean_json_like_text fallback).
@@ -212,7 +195,7 @@ def extract_json_array(text):
 
 def _parse_llm_json_object(raw):
     """Parse a JSON object from LLM text (fences, trailing commas, embedded object)."""
-    return parse_ollama_resume_json_response(raw or "")
+    return parse_llm_json_response(raw or "")
 
 
 def save_json_output(data, output_path):
@@ -221,12 +204,15 @@ def save_json_output(data, output_path):
     print(f"[DONE] Parsed resume saved to: {output_path}")
 
 
-def try_ollama_chat(prompt, model="llama3", max_retries=3, max_tokens=None, temperature=None):
+def try_llm_chat(prompt, model=None, max_retries=3, max_tokens=None, temperature=None, reasoning_effort=None):
+    """One-prompt chat with retries. model=None uses the main model (see common/llm/settings.py)."""
     from common.llm.bedrock import is_fatal_llm_error
     from common.llm.factory import chat as llm_chat
+    from common.llm.settings import resolve_model
 
-    resolved_model = resolve_ollama_model_name(model)
+    resolved_model = resolve_model(model)
     messages = [{"role": "user", "content": prompt}]
+    last_error = None
     for attempt in range(max_retries):
         try:
             kwargs = {"model": resolved_model, "messages": messages}
@@ -234,17 +220,21 @@ def try_ollama_chat(prompt, model="llama3", max_retries=3, max_tokens=None, temp
                 kwargs["max_tokens"] = max_tokens
             if temperature is not None:
                 kwargs["temperature"] = temperature
+            if reasoning_effort:
+                kwargs["reasoning_effort"] = reasoning_effort
             response = llm_chat(**kwargs)
             tracker = getattr(_token_tls, "tracker", None)
             if tracker is not None:
                 tracker.record(response, prompt_text=prompt)
             return response
         except Exception as e:
+            last_error = e
             print(f"[WARNING] LLM attempt {attempt+1} failed for model '{resolved_model}': {e}")
-            if is_fatal_llm_error(e):
-                # Config / IAM / unknown-model errors will not fix themselves on retry.
+            # Config / IAM / unknown-model errors (Bedrock) and billing / auth errors (OpenRouter 401,
+            # 402, 403) will not fix themselves on retry: stop now and surface the real reason.
+            if is_fatal_llm_error(e) or any(c in str(e) for c in ("HTTP 402", "HTTP 401", "HTTP 403")):
                 raise
-    raise RuntimeError("LLM API failed after multiple attempts.")
+    raise RuntimeError(f"LLM API failed: {last_error}" if last_error else "LLM API failed after multiple attempts.")
 
 
 def save_questions_to_csv(questions_by_level, output_path):
